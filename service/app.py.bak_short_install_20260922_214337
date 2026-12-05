@@ -1,0 +1,352 @@
+"""XUI Gestor — API SaaS. Banco próprio; não usa o banco XUI para assinaturas."""
+import hashlib,hmac,json,os,secrets,sqlite3,time,uuid,smtplib,ssl,re
+from contextlib import contextmanager
+from pathlib import Path
+from email.message import EmailMessage
+from urllib.parse import urlparse
+from decimal import Decimal
+import httpx
+from cryptography.fernet import Fernet
+from fastapi import FastAPI,HTTPException,Request,Depends
+from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel,Field
+
+DATA=Path(os.environ.get('GESTOR_DATA','./data')); DATA.mkdir(parents=True,exist_ok=True)
+DB=DATA/'gestor.sqlite3'
+KEY=os.environ.get('GESTOR_ENCRYPTION_KEY')
+if not KEY: raise RuntimeError('Configure GESTOR_ENCRYPTION_KEY antes de iniciar.')
+crypt=Fernet(KEY.encode())
+app=FastAPI(title='XUI Gestor',version='0.1.0')
+origins=[s.strip() for s in os.environ.get('GESTOR_ORIGINS','').split(',') if s.strip()]
+app.add_middleware(CORSMiddleware,allow_origins=origins,allow_credentials=False,allow_methods=['GET','POST','DELETE'],allow_headers=['Authorization','Content-Type'])
+
+def now():return int(time.time())
+def uid():return uuid.uuid4().hex
+def digest(s):return hashlib.sha256(s.encode()).hexdigest()
+def pack(v):return json.dumps(v,ensure_ascii=False)
+@contextmanager
+def db():
+ c=sqlite3.connect(DB,timeout=30);c.row_factory=sqlite3.Row;c.execute('PRAGMA foreign_keys=ON')
+ try:yield c;c.commit()
+ except: c.rollback();raise
+ finally:c.close()
+with db() as c:c.executescript(Path(__file__).with_name('schema.sql').read_text())
+
+def pwd(value,salt=None):
+ salt=salt or secrets.token_hex(16)
+ return salt+':'+hashlib.scrypt(value.encode(),salt=salt.encode(),n=16384,r=8,p=1).hex()
+def check(value,stored):return hmac.compare_digest(pwd(value,stored.split(':')[0]),stored)
+def allowed(u):return u['role']=='admin' or (not u['blocked'] and u['expires']>now())
+def user(req:Request):
+ token=req.headers.get('authorization','').removeprefix('Bearer ')
+ with db() as c:r=c.execute('SELECT u.* FROM users u JOIN sessions s ON s.user_id=u.id WHERE s.token=? AND s.expires>?',(digest(token),now())).fetchone()
+ if not r:raise HTTPException(401,'Entre na sua conta.')
+ return dict(r)
+def active(u=Depends(user)):
+ if not allowed(u):raise HTTPException(402,'Assinatura vencida ou acesso suspenso. Consulte as cobranças.')
+ return u
+def admin(u=Depends(user)):
+ if u['role']!='admin':raise HTTPException(403,'Acesso administrativo necessário.')
+ return u
+def public_user(u):return {k:u[k] for k in ['id','name','email','role','plan_id','expires','blocked','referral_code','created']}
+def owned(c,table,id,u):
+ if table not in {'servers','sources','jobs','invoices'}:raise ValueError('table')
+ r=c.execute(f'SELECT * FROM {table} WHERE id=? AND user_id=?',(id,u['id'])).fetchone()
+ if not r:raise HTTPException(404,'Registro não encontrado.')
+ return r
+
+def enqueue(c,s,kind='import'):
+ pending=c.execute("SELECT id FROM jobs WHERE source_id=? AND status IN ('queued','running')",(s['id'],)).fetchone()
+ if pending:return pending['id']
+ id=uid();c.execute('INSERT INTO jobs(id,user_id,server_id,source_id,kind,created) VALUES(?,?,?,?,?,?)',(id,s['user_id'],s['server_id'],s['id'],kind,now()))
+ c.execute('UPDATE sources SET last_run=? WHERE id=?',(now(),s['id']));return id
+
+class Login(BaseModel):
+ email:str=Field(max_length=254);password:str=Field(min_length=1,max_length=200)
+class Registration(Login):
+ name:str=Field(min_length=2,max_length=150);referral:str=''
+@app.get('/health')
+def health():return {'status':'ok','version':'0.1.0'}
+@app.post('/auth/register')
+def register(v:Registration):
+ if len(v.password)<12 or not re.fullmatch(r'[^\s@]+@[^\s@]+\.[^\s@]+',v.email):raise HTTPException(400,'Use e-mail válido e senha de pelo menos 12 caracteres.')
+ with db() as c:
+  ref=c.execute('SELECT id FROM users WHERE referral_code=?',(v.referral,)).fetchone() if v.referral else None
+  if v.referral and not ref:raise HTTPException(400,'Código de indicação inválido.')
+  try:c.execute('INSERT INTO users(id,name,email,password,referral_code,referrer,created) VALUES(?,?,?,?,?,?,?)',(uid(),v.name,v.email.lower().strip(),pwd(v.password),secrets.token_hex(5),ref['id'] if ref else None,now()))
+  except sqlite3.IntegrityError:raise HTTPException(409,'Não foi possível cadastrar esse e-mail.')
+ return {'ok':True}
+@app.post('/auth/login')
+def login(v:Login,req:Request):
+ email=v.email.lower().strip(); key=digest(email)
+ with db() as c:
+  r=c.execute('SELECT * FROM login_limits WHERE key=?',(key,)).fetchone()
+  if r and r['window']>now()-900 and r['attempts']>=10:raise HTTPException(429,'Aguarde 15 minutos para tentar novamente.')
+  u=c.execute('SELECT * FROM users WHERE email=?',(email,)).fetchone()
+  if not u or not check(v.password,u['password']):
+   if not r or r['window']<now()-900:c.execute('INSERT OR REPLACE INTO login_limits VALUES(?,?,?)',(key,1,now()))
+   else:c.execute('UPDATE login_limits SET attempts=attempts+1 WHERE key=?',(key,))
+   c.commit();raise HTTPException(401,'E-mail ou senha incorretos.')
+  c.execute('DELETE FROM login_limits WHERE key=?',(key,));token=secrets.token_urlsafe(40)
+  c.execute('INSERT INTO sessions VALUES(?,?,?)',(digest(token),u['id'],now()+43200))
+  return {'token':token,'user':public_user(u)}
+@app.post('/auth/logout')
+def logout(req:Request,u=Depends(user)):
+ with db() as c:c.execute('DELETE FROM sessions WHERE token=?',(digest(req.headers['authorization'].removeprefix('Bearer ')),))
+ return {'ok':True}
+@app.get('/me')
+def me(u=Depends(user)):return {**public_user(u),'active':allowed(u)}
+@app.get('/plans')
+def plans():
+ with db() as c:return [dict(r) for r in c.execute('SELECT * FROM plans WHERE active=1 ORDER BY price_cents')]
+class Plan(BaseModel):
+ name:str=Field(min_length=2,max_length=80);price_cents:int=Field(ge=100,le=10000000);days:int=Field(ge=1,le=366);server_limit:int=Field(ge=1,le=1000)
+@app.post('/admin/plans')
+def plan(v:Plan,u=Depends(admin)):
+ with db() as c:c.execute('INSERT INTO plans(id,name,price_cents,days,server_limit) VALUES(?,?,?,?,?)',(uid(),v.name,v.price_cents,v.days,v.server_limit))
+ return {'ok':True}
+@app.post('/admin/plans/{id}')
+def edit_plan(id:str,v:Plan,u=Depends(admin)):
+ with db() as c:
+  r=c.execute('UPDATE plans SET name=?,price_cents=?,days=?,server_limit=? WHERE id=?',(v.name,v.price_cents,v.days,v.server_limit,id))
+  if not r.rowcount:raise HTTPException(404,'Plano não encontrado.')
+ return {'ok':True}
+@app.get('/admin/clients')
+def clients(u=Depends(admin)):
+ with db() as c:return [{**public_user(r),'active':allowed(r)} for r in c.execute('SELECT * FROM users ORDER BY created DESC')]
+class Access(BaseModel):
+ plan_id:str;expires:int=Field(ge=0);blocked:bool=False
+@app.post('/admin/clients/{id}')
+def change_client(id:str,v:Access,u=Depends(admin)):
+ with db() as c:
+  if not c.execute('SELECT id FROM plans WHERE id=?',(v.plan_id,)).fetchone():raise HTTPException(400,'Plano não encontrado.')
+  c.execute("UPDATE users SET plan_id=?,expires=?,blocked=? WHERE id=? AND role='client'",(v.plan_id,v.expires,int(v.blocked),id))
+ return {'ok':True}
+
+class Server(BaseModel):name:str=Field(min_length=2,max_length=100)
+@app.get('/servers')
+def servers(u=Depends(user)):
+ with db() as c:return [{**{k:r[k] for k in ['id','name','heartbeat']},'inventory':json.loads(r['inventory'])} for r in c.execute('SELECT * FROM servers WHERE user_id=?',(u['id'],))]
+@app.post('/servers')
+def add_server(v:Server,u=Depends(active)):
+ with db() as c:
+  c.execute('BEGIN IMMEDIATE')
+  if u['role']!='admin':
+   p=c.execute('SELECT server_limit FROM plans WHERE id=?',(u['plan_id'],)).fetchone()
+   if not p or c.execute('SELECT count(*) FROM servers WHERE user_id=?',(u['id'],)).fetchone()[0]>=p[0]:raise HTTPException(400,'Limite de servidores do plano atingido.')
+  id=uid();token=secrets.token_urlsafe(48)
+  c.execute('INSERT INTO servers(id,user_id,name,token) VALUES(?,?,?,?)',(id,u['id'],v.name,digest(token)))
+ return {'id':id,'token':token,'message':'Salve o token no arquivo local do agente. Ele será exibido uma única vez.'}
+class Options(BaseModel):
+ content_type:str='auto';direct_source:bool=False;on_demand:bool=True;server_id:int=Field(ge=1);bouquet_ids:list[int]=[];category_id:int|None=None;create_categories:bool=True;use_tmdb:bool=True;interval_hours:int=Field(default=0,ge=0,le=720)
+class Source(BaseModel):
+ name:str=Field(min_length=2,max_length=100);server_id:str;url:str=Field(max_length=4000);options:Options
+@app.get('/sources')
+def sources(u=Depends(user)):
+ with db() as c:return [{**{k:r[k] for k in ['id','name','server_id','interval_hours','last_run']},'options':json.loads(r['options'])} for r in c.execute('SELECT * FROM sources WHERE user_id=?',(u['id'],))]
+@app.post('/sources')
+def add_source(v:Source,u=Depends(active)):
+ p=urlparse(v.url)
+ if p.scheme not in ['http','https'] or not p.hostname or p.username:raise HTTPException(400,'Use uma URL HTTP/HTTPS válida, sem autenticação embutida antes do domínio.')
+ if v.options.content_type not in ['auto','live','movie','series']:raise HTTPException(400,'Tipo inválido.')
+ if v.options.direct_source and v.options.on_demand:raise HTTPException(400,'Modo direto e on-demand não devem ser ativados juntos neste importador.')
+ with db() as c:
+  owned(c,'servers',v.server_id,u);id=uid()
+  c.execute('INSERT INTO sources(id,user_id,server_id,name,secret,options,interval_hours) VALUES(?,?,?,?,?,?,?)',(id,u['id'],v.server_id,v.name,crypt.encrypt(v.url.encode()).decode(),pack(v.options.model_dump()),v.options.interval_hours))
+ return {'id':id}
+@app.post('/sources/{id}/run')
+def run_source(id:str,u=Depends(active)):
+ with db() as c:
+  c.execute('BEGIN IMMEDIATE');s=owned(c,'sources',id,u);return {'id':enqueue(c,s)}
+@app.delete('/sources/{id}')
+def delete_source(id:str,u=Depends(active)):
+ with db() as c:
+  owned(c,'sources',id,u)
+  if c.execute("SELECT 1 FROM jobs WHERE source_id=? AND status IN ('running','queued')",(id,)).fetchone():raise HTTPException(409,'Aguarde a tarefa terminar.')
+  c.execute('UPDATE jobs SET source_id=NULL WHERE source_id=?',(id,));c.execute('DELETE FROM sources WHERE id=?',(id,))
+ return {'ok':True}
+@app.get('/jobs')
+def jobs(u=Depends(user)):
+ with db() as c:return [{**dict(r),'result':json.loads(r['result'])} for r in c.execute('SELECT id,source_id,kind,status,result,created,attempts FROM jobs WHERE user_id=? ORDER BY created DESC LIMIT 100',(u['id'],))]
+
+
+@app.post('/agent/bootstrap')
+def agent_bootstrap(req:Request):
+ token=req.headers.get('authorization','').removeprefix('Bearer ')
+ if not token:
+  raise HTTPException(401,'Token de instalação ausente.')
+ with db() as c:
+  c.execute('BEGIN IMMEDIATE')
+  s=c.execute(
+   'SELECT * FROM servers WHERE token=?',
+   (digest(token),)
+  ).fetchone()
+  if not s:
+   raise HTTPException(
+    401,
+    'Token de instalação inválido ou já utilizado.'
+   )
+  u=c.execute(
+   'SELECT * FROM users WHERE id=?',
+   (s['user_id'],)
+  ).fetchone()
+  if not allowed(u):
+   raise HTTPException(
+    402,
+    'Assinatura suspensa.'
+   )
+  novo=secrets.token_urlsafe(48)
+  c.execute(
+   'UPDATE servers SET token=? WHERE id=?',
+   (digest(novo),s['id'])
+  )
+ return {
+  'token':novo,
+  'server_id':s['id'],
+  'name':s['name']
+ }
+
+def agent(req:Request):
+ token=req.headers.get('authorization','').removeprefix('Bearer ')
+ with db() as c:
+  s=c.execute('SELECT * FROM servers WHERE token=?',(digest(token),)).fetchone()
+  if not s:raise HTTPException(401,'Agente não autorizado.')
+  u=c.execute('SELECT * FROM users WHERE id=?',(s['user_id'],)).fetchone()
+  if not allowed(u):raise HTTPException(402,'Assinatura suspensa. O XUI permanece intacto.')
+ return dict(s)
+class Heartbeat(BaseModel):inventory:dict
+@app.post('/agent/heartbeat')
+def heartbeat(v:Heartbeat,s=Depends(agent)):
+ # Permitir somente inventário; jamais receber credenciais do XUI/TMDB.
+ inv={k:v.inventory.get(k) for k in ['servers','categories','bouquets','tmdb_configured','schema_ok','version','activation_configured']}
+ if len(pack(inv))>500000:raise HTTPException(413,'Inventário grande demais.')
+ with db() as c:c.execute('UPDATE servers SET heartbeat=?,inventory=? WHERE id=?',(now(),pack(inv),s['id']))
+ return {'ok':True}
+@app.post('/agent/claim')
+def claim(s=Depends(agent)):
+ with db() as c:
+  c.execute('BEGIN IMMEDIATE')
+  c.execute("UPDATE jobs SET status='queued',lease=NULL WHERE server_id=? AND status='running' AND leased_until<? AND attempts<5",(s['id'],now()))
+  c.execute("UPDATE jobs SET status='failed',result=? WHERE server_id=? AND status='running' AND leased_until<? AND attempts>=5",(pack({'message':'Número máximo de tentativas atingido.'}),s['id'],now()))
+  j=c.execute("SELECT * FROM jobs WHERE server_id=? AND status='queued' ORDER BY created LIMIT 1",(s['id'],)).fetchone()
+  if not j:return {'job':None}
+  src=c.execute('SELECT * FROM sources WHERE id=? AND user_id=?',(j['source_id'],s['user_id'])).fetchone()
+  if not src:raise HTTPException(409,'Fonte não disponível.')
+  lease=secrets.token_urlsafe(32);c.execute("UPDATE jobs SET status='running',lease=?,leased_until=?,attempts=attempts+1 WHERE id=?",(lease,now()+600,j['id']))
+  return {'job':{'id':j['id'],'lease':lease,'source_id':src['id'],'url':crypt.decrypt(src['secret'].encode()).decode(),'options':json.loads(src['options'])}}
+class Result(BaseModel):lease:str;status:str='running';result:dict={}
+@app.post('/agent/jobs/{id}')
+def result(id:str,v:Result,s=Depends(agent)):
+ if v.status not in ['running','completed','review','pending_activation','failed']:raise HTTPException(400,'Status inválido.')
+ if len(pack(v.result))>50000:raise HTTPException(413,'Resultado muito grande.')
+ with db() as c:
+  r=c.execute("UPDATE jobs SET status=?,result=?,leased_until=? WHERE id=? AND server_id=? AND lease=? AND status='running'",(v.status,pack(v.result),now()+600,id,s['id'],v.lease))
+  if not r.rowcount:raise HTTPException(409,'A tarefa não pertence a esta execução.')
+ return {'ok':True}
+
+@app.get('/invoices')
+def invoices(u=Depends(user)):
+ with db() as c:return [dict(r) for r in c.execute('SELECT * FROM invoices WHERE user_id=? ORDER BY created DESC LIMIT 100',(u['id'],))]
+class Checkout(BaseModel):plan_id:str
+@app.post('/invoices')
+def invoice(v:Checkout,u=Depends(user)):
+ with db() as c:
+  c.execute('BEGIN IMMEDIATE')
+  p=c.execute('SELECT * FROM plans WHERE id=? AND active=1',(v.plan_id,)).fetchone()
+  if not p:raise HTTPException(400,'Plano indisponível.')
+  old=c.execute("SELECT * FROM invoices WHERE user_id=? AND status='pending'",(u['id'],)).fetchone()
+  if old:return dict(old)
+  id=uid();c.execute('INSERT INTO invoices(id,user_id,plan_id,amount_cents,days,due,created) VALUES(?,?,?,?,?,?,?)',(id,u['id'],p['id'],p['price_cents'],p['days'],now()+3*86400,now()))
+  c.execute('INSERT INTO notices(id,user_id,invoice_id,kind) VALUES(?,?,?,?)',(uid(),u['id'],id,'created'))
+ return {'id':id,'status':'pending','message':'Cobrança criada. Configure o provedor para gerar o link de pagamento.'}
+
+@app.get('/referrals')
+def referrals(u=Depends(user)):
+ with db() as c:
+  credits=[dict(r) for r in c.execute('SELECT days,created FROM referral_credits WHERE referrer=? ORDER BY created DESC',(u['id'],))]
+  return {'code':u['referral_code'],'count':c.execute('SELECT count(*) FROM users WHERE referrer=?',(u['id'],)).fetchone()[0],'credits':credits}
+class ReferralSettings(BaseModel):days:int=Field(ge=0,le=366)
+@app.post('/admin/referral')
+def referral_settings(v:ReferralSettings,u=Depends(admin)):
+ with db() as c:c.execute('INSERT OR REPLACE INTO settings VALUES(?,?)',('referral_days',str(v.days)))
+ return {'ok':True}
+@app.get('/admin/settings')
+def settings(u=Depends(admin)):
+ with db() as c:
+  r=c.execute("SELECT value FROM settings WHERE key='referral_days'").fetchone()
+ return {'referral_days':int(r[0]) if r else 0,'payments_configured':bool(os.environ.get('PAYMENT_WEBHOOK_SECRET')),'email_configured':bool(os.environ.get('SMTP_HOST'))}
+
+def settle(c,i,payment_id):
+ if i['status']=='paid':return
+ if i['status']!='pending':raise HTTPException(409,'Cobrança não está pendente.')
+ c.execute("UPDATE invoices SET status='paid',provider_id=?,paid=? WHERE id=?",(payment_id,now(),i['id']))
+ u=c.execute('SELECT * FROM users WHERE id=?',(i['user_id'],)).fetchone()
+ c.execute('UPDATE users SET expires=?,plan_id=? WHERE id=?',(max(now(),u['expires'])+i['days']*86400,i['plan_id'],u['id']))
+ # Bloqueio manual não é removido pelo pagamento.
+ r=c.execute("SELECT value FROM settings WHERE key='referral_days'").fetchone();days=int(r[0]) if r else 0
+ if u['referrer'] and days:
+  inserted=c.execute('INSERT OR IGNORE INTO referral_credits VALUES(?,?,?,?,?,?)',(uid(),u['referrer'],u['id'],i['id'],days,now()))
+  if inserted.rowcount:c.execute('UPDATE users SET expires=max(expires,?)+? WHERE id=?',(now(),days*86400,u['referrer']))
+
+@app.post('/payments/confirmed')
+async def payment_confirmed(req:Request):
+ """Contrato para adaptador de gateway verificado; NÃO expor segredo ao navegador."""
+ raw=await req.body();secret=os.environ.get('PAYMENT_WEBHOOK_SECRET','');stamp=req.headers.get('x-timestamp','');sig=req.headers.get('x-signature','')
+ if len(raw)>16000:raise HTTPException(413,'Payload grande demais.')
+ try:valid_time=abs(now()-int(stamp))<=300
+ except ValueError:valid_time=False
+ expected=hmac.new(secret.encode(),stamp.encode()+b'.'+raw,hashlib.sha256).hexdigest()
+ if not secret or not valid_time or not hmac.compare_digest(sig,expected):raise HTTPException(401,'Assinatura inválida.')
+ try:v=json.loads(raw); event=str(v['event_id']); payment_id=str(v['payment_id']);invoice_id=str(v['invoice_id']);amount=int(v['amount_cents'])
+ except (ValueError,KeyError,TypeError):raise HTTPException(400,'Evento inválido.')
+ if v.get('currency')!='BRL' or v.get('status')!='paid':raise HTTPException(400,'Somente liquidações confirmadas em BRL.')
+ with db() as c:
+  c.execute('BEGIN IMMEDIATE')
+  if c.execute('SELECT id FROM events WHERE id=?',(event,)).fetchone():return {'ok':True,'duplicate':True}
+  i=c.execute('SELECT * FROM invoices WHERE id=?',(invoice_id,)).fetchone()
+  if not i or i['amount_cents']!=amount:raise HTTPException(400,'Cobrança ou valor divergente.')
+  try:settle(c,i,payment_id)
+  except sqlite3.IntegrityError:raise HTTPException(409,'Pagamento já associado a outra cobrança.')
+  c.execute('INSERT INTO events VALUES(?,?)',(event,now()))
+ return {'ok':True}
+
+class InvoiceLink(BaseModel):payment_url:str;provider_id:str
+@app.post('/admin/invoices/{id}/link')
+def invoice_link(id:str,v:InvoiceLink,u=Depends(admin)):
+ if not v.payment_url.startswith('https://'):raise HTTPException(400,'O link deve usar HTTPS.')
+ with db() as c:c.execute("UPDATE invoices SET payment_url=?,provider_id=? WHERE id=? AND status='pending'",(v.payment_url,v.provider_id,id))
+ return {'ok':True}
+
+def tick():
+ with db() as c:
+  c.execute('BEGIN IMMEDIATE')
+  for s in c.execute("SELECT s.* FROM sources s JOIN users u ON u.id=s.user_id WHERE interval_hours>0 AND last_run+interval_hours*3600<=? AND (u.role='admin' OR (u.blocked=0 AND u.expires>?))",(now(),now())).fetchall():enqueue(c,s)
+  for u in c.execute("SELECT * FROM users WHERE role='client' AND blocked=0 AND plan_id IS NOT NULL AND expires<=?",(now()+3*86400,)).fetchall():
+   if c.execute("SELECT 1 FROM invoices WHERE user_id=? AND status='pending'",(u['id'],)).fetchone():continue
+   p=c.execute('SELECT * FROM plans WHERE id=?',(u['plan_id'],)).fetchone()
+   if not p or not p['active']:continue
+   id=uid();c.execute('INSERT INTO invoices(id,user_id,plan_id,amount_cents,days,due,created) VALUES(?,?,?,?,?,?,?)',(id,u['id'],p['id'],p['price_cents'],p['days'],max(now(),u['expires']),now()))
+   c.execute('INSERT INTO notices(id,user_id,invoice_id,kind) VALUES(?,?,?,?)',(uid(),u['id'],id,'renewal'))
+  c.execute('DELETE FROM sessions WHERE expires<?',(now(),))
+ if os.environ.get('SMTP_HOST'):send_notices()
+
+def send_notices():
+ with db() as c:rows=c.execute('SELECT n.id,u.email,u.name,i.amount_cents,i.payment_url FROM notices n JOIN users u ON u.id=n.user_id JOIN invoices i ON i.id=n.invoice_id WHERE n.sent=0 AND i.payment_url IS NOT NULL AND i.status=\'pending\' LIMIT 50').fetchall()
+ for r in rows:
+  msg=EmailMessage();msg['From']=os.environ['SMTP_FROM'];msg['To']=r['email'];msg['Subject']='Sua assinatura — cobrança disponível'
+  msg.set_content(f"Olá, {r['name']}.\nSua cobrança de R$ {r['amount_cents']/100:.2f} está disponível.\n{r['payment_url']}\nO acesso ao sistema depende de assinatura vigente.")
+  with smtplib.SMTP(os.environ['SMTP_HOST'],int(os.environ.get('SMTP_PORT','587')),timeout=30) as smtp:
+   smtp.starttls(context=ssl.create_default_context())
+   if os.environ.get('SMTP_USER'):smtp.login(os.environ['SMTP_USER'],os.environ['SMTP_PASSWORD'])
+   smtp.send_message(msg)
+  with db() as c:c.execute('UPDATE notices SET sent=? WHERE id=?',(now(),r['id']))
+
+if __name__=='__main__':
+ import argparse,getpass
+ p=argparse.ArgumentParser();p.add_argument('command',choices=['admin','tick']);args=p.parse_args()
+ if args.command=='tick':tick()
+ else:
+  email=input('E-mail do administrador: ').strip().lower();password=getpass.getpass('Senha (mínimo 12 caracteres): ')
+  if len(password)<12:raise SystemExit('Senha curta.')
+  with db() as c:c.execute('INSERT INTO users(id,name,email,password,role,referral_code,created) VALUES(?,?,?,?,?,?,?)',(uid(),'Administrador',email,pwd(password),'admin',secrets.token_hex(5),now()))
+  print('Administrador criado.')

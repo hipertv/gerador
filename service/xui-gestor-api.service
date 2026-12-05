@@ -1,0 +1,17 @@
+[Unit]
+Description=XUI Gestor API
+After=network-online.target
+[Service]
+User=xuigestor
+Group=xuigestor
+WorkingDirectory=/opt/xui-gestor/service
+EnvironmentFile=/etc/xui-gestor/api.env
+ExecStart=/opt/xui-gestor/.venv/bin/uvicorn app:app --host 127.0.0.1 --port 8097 --workers 1
+Restart=on-failure
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/xui-gestor
+UMask=0077
+[Install]
+WantedBy=multi-user.target

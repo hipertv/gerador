@@ -1,0 +1,14 @@
+[Unit]
+Description=XUI Gestor agente local
+After=network-online.target
+[Service]
+User=xuigestor
+Group=xuigestor
+WorkingDirectory=/opt/xui-gestor/agent
+ExecStart=/opt/xui-gestor/.venv/bin/python agent.py /etc/xui-gestor/agent.json
+Restart=on-failure
+NoNewPrivileges=true
+PrivateTmp=true
+UMask=0077
+[Install]
+WantedBy=multi-user.target

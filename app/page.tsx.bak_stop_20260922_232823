@@ -1,0 +1,1076 @@
+"use client";
+import {useState,useEffect,useCallback,type FormEvent} from 'react';
+import {LayoutDashboard,RefreshCw,Server,Film,Layers,Link2,History,Users,Wallet,Gift,Settings,ArrowUpRight,Plus,Upload,Check,AlertCircle,ChevronRight,LogOut,Play,Radio,Search,ShieldCheck,Loader2,Copy,FileText,Trash2} from 'lucide-react';
+import {SidebarProvider,Sidebar,SidebarHeader,SidebarContent,SidebarGroup,SidebarGroupLabel,SidebarMenu,SidebarMenuItem,SidebarMenuButton,SidebarFooter,SidebarInset,SidebarTrigger} from '@/components/ui/sidebar';
+import {Button} from '@/components/ui/button';
+import {Input} from '@/components/ui/input';
+import {Label} from '@/components/ui/label';
+import {Select,SelectTrigger,SelectValue,SelectContent,SelectItem} from '@/components/ui/select';
+import {Switch} from '@/components/ui/switch';
+import {Checkbox} from '@/components/ui/checkbox';
+import {Table,TableHeader,TableHead,TableRow,TableBody,TableCell} from '@/components/ui/table';
+import {Dialog,DialogContent,DialogHeader,DialogTitle,DialogDescription} from '@/components/ui/dialog';
+import {Toaster,toast} from 'sonner';
+
+type Row=Record<string,any>;
+const DEFAULT_API='https://169.58.184.175:8443';
+const names:Record<string,string>={overview:'Visão geral',import:'Importar M3U',sources:'Fontes e AutoSync',movies:'Filmes',series:'Séries',live:'Canais ao vivo',history:'Histórico de sincronizações',servers:'Servidores XUI',billing:'Minha assinatura',referrals:'Indicações',clients:'Clientes',plans:'Planos e valores',settings:'Configurações'};
+const money=(n:number)=>new Intl.NumberFormat('pt-BR',{style:'currency',currency:'BRL'}).format(n/100);
+const date=(n:number)=>n?new Date(n*1000).toLocaleString('pt-BR'):'—';
+function Picker({value,onChange,options,placeholder='Selecione'}:{value:string,onChange:(s:string)=>void,options:{value:string,label:string}[],placeholder?:string}){return <Select value={value} onValueChange={onChange}><SelectTrigger className="w-full h-11"><SelectValue placeholder={placeholder}/></SelectTrigger><SelectContent>{options.map(o=><SelectItem key={o.value} value={o.value}>{o.label}</SelectItem>)}</SelectContent></Select>}
+function Field({label,children}:{label:string,children:React.ReactNode}){return <div className="field"><Label>{label}</Label>{children}</div>}
+function Empty({icon:Icon=Layers,title,text,action}:{icon?:any,title:string,text:string,action?:React.ReactNode}){return <div className="empty"><Icon size={30}/><h3>{title}</h3><p>{text}</p>{action}</div>}
+function Status({value}:{value:string}){const map:Record<string,string>={queued:'Na fila',running:'Em andamento',completed:'Concluída',failed:'Falhou',review:'Revisão / simulação',pending_activation:'Aguardando ativação',pending:'Pendente',paid:'Pago'};return <span className={'badge '+(value==='completed'||value==='paid'?'good':value==='failed'?'bad':'')}>{map[value]||value}</span>}
+function parsePreview(text:string){const rows:Row[]=[];let info:Row|null=null;for(const line of text.split(/\r?\n/)){if(line.startsWith('#EXTINF:')){let quote=false,split=-1;for(let i=0;i<line.length;i++){if(line[i]==='"')quote=!quote;if(line[i]===','&&!quote){split=i;break}}const attr=(k:string)=>line.match(new RegExp(k+'="([^"]*)"'))?.[1]||'';info={name:line.slice(split+1),category:attr('group-title')||'Sem categoria'};}else if(info&&/^https?:\/\//i.test(line)){const path=new URL(line.trim()).pathname;const type=/\bS\d+\s*E\d+\b|\b\d+x\d+\b/i.test(info.name)?'Série':/\/movie\/|\.(mp4|mkv|avi|mov|m4v)$/i.test(path)?'Filme':/\/live\/|\.(ts|m3u8)$/i.test(path)?'Canal':'Revisar';rows.push({...info,type});info=null;}}return rows;}
+export default function Home(){
+ const [tab,setTab]=useState('overview'),[api,setApi]=useState(DEFAULT_API),[token,setToken]=useState(''),[user,setUser]=useState<Row|null>(null),[servers,setServers]=useState<Row[]>([]),[sources,setSources]=useState<Row[]>([]),[jobs,setJobs]=useState<Row[]>([]),[plans,setPlans]=useState<Row[]>([]),[invoices,setInvoices]=useState<Row[]>([]),[clients,setClients]=useState<Row[]>([]),[referrals,setReferrals]=useState<Row|null>(null),[settings,setSettings]=useState<Row>({}),[busy,setBusy]=useState(false),[loginOpen,setLoginOpen]=useState(false),[register,setRegister]=useState(false),[newToken,setNewToken]=useState(''),[connectingServer,setConnectingServer]=useState(''),[editClient,setEditClient]=useState<Row|null>(null),[editPlan,setEditPlan]=useState<Row|null>(null);
+ const [sourceName,setSourceName]=useState(''),[url,setUrl]=useState(''),[server,setServer]=useState(''),[destination,setDestination]=useState(''),[type,setType]=useState('auto'),[category,setCategory]=useState('auto'),[bouquets,setBouquets]=useState<number[]>([]),[direct,setDirect]=useState(false),[onDemand,setOnDemand]=useState(true),[tmdb,setTmdb]=useState(true),[createCats,setCreateCats]=useState(true),[interval,setSyncInterval]=useState('0'),[preview,setPreview]=useState<Row[]>([]),[filename,setFilename]=useState(''),[query,setQuery]=useState('');
+ const [movieUrls,setMovieUrls]=useState<string[]>(['']),[allowDuplicates,setAllowDuplicates]=useState(false),[categoryMode,setCategoryMode]=useState('list'),[allowAdult,setAllowAdult]=useState(false),[adultBouquets,setAdultBouquets]=useState<number[]>([]);
+ useEffect(()=>{setApi(DEFAULT_API)},[]);
+ const call=useCallback(async(path:string,method='GET',body?:unknown,override?:string)=>{
+  if(!api)throw Error('Configure o endereço da API e entre na sua conta.');
+  const base=api.replace(/\/$/,'');const parsed=new URL(base);
+  if(parsed.protocol!=='https:'&&!(parsed.protocol==='http:'&&['localhost','127.0.0.1'].includes(parsed.hostname)))throw Error('Use HTTPS para conectar ao serviço.');
+  const res=await fetch(base+path,{method,headers:{'Content-Type':'application/json',...((override||token)?{Authorization:'Bearer '+(override||token)}:{})},body:body===undefined?undefined:JSON.stringify(body)});
+  const data:any=await res.json();if(!res.ok)throw Error(typeof data.detail==='string'?data.detail:'Verifique os campos e tente novamente.');return data;
+ },[api,token]);
+ const load=useCallback(async(t?:string)=>{if(!(t||token))return;const results=await Promise.all(['/me','/servers','/sources','/jobs','/plans','/invoices','/referrals'].map(p=>call(p,'GET',undefined,t)));setUser(results[0]);setServers(results[1]);setSources(results[2]);setJobs(results[3]);setPlans(results[4]);setInvoices(results[5]);setReferrals(results[6]);if(results[0].role==='admin'){setClients(await call('/admin/clients','GET',undefined,t));setSettings(await call('/admin/settings','GET',undefined,t));}},[call,token]);
+ useEffect(()=>{if(!token)return;const id=setInterval(()=>{load().catch(()=>{})},30000);return()=>clearInterval(id)},[token,load]);
+  useEffect(()=>{if(!token)return;const ativo=jobs.some(j=>['queued','running'].includes(j.status));if(!ativo)return;const id=setInterval(()=>{load().catch(()=>{})},2500);return()=>clearInterval(id)},[token,load,jobs]);
+ useEffect(()=>{
+  if(!newToken||!connectingServer||!token)return;
+  const id=setInterval(async()=>{
+   try{
+    const ss=await call('/servers');
+    setServers(ss);
+    const atual=ss.find((x:Row)=>x.id===connectingServer);
+    if(atual&&atual.heartbeat>Date.now()/1000-120){
+     setNewToken('');
+     setConnectingServer('');
+     toast.success('WEBSTREAM conectado.');
+    }
+   }catch{}
+  },2000);
+  return()=>clearInterval(id);
+ },[newToken,connectingServer,token,call]);
+
+ async function action(fn:()=>Promise<void>){setBusy(true);try{await fn()}catch(e){toast.error((e as Error).message)}finally{setBusy(false)}}
+ const inv=servers.find(s=>s.id===server)?.inventory||{};
+ const connected=servers.filter(s=>s.heartbeat>Date.now()/1000-120).length;
+ const apiBase=api.replace(/\/$/,'');
+ const installCommand=newToken&&apiBase?`curl -fsSL '${apiBase}/scripts/connect/${newToken}.sh' | sudo sh`:'';
+ const navigate=(id:string)=>{setTab(id);if(['movies','series','live'].includes(id))setType(id==='movies'?'movie':id==='series'?'series':'live')};
+ const nav=[{label:'OPERAÇÃO',items:[['overview','Visão geral',LayoutDashboard],['import','Importar M3U',Upload],['sources','Fontes e AutoSync',RefreshCw],['movies','Filmes',Film],['series','Séries',Layers],['live','Canais ao vivo',Radio],['history','Histórico',History]]},{label:'MINHA CONTA',items:[['servers','Servidores XUI',Server],['billing','Minha assinatura',Wallet],['referrals','Indicações',Gift]]},...(!user||user.role==='admin'?[{label:'ADMINISTRAÇÃO',items:[['clients','Clientes',Users],['plans','Planos e valores',Wallet],['settings','Configurações',Settings]]}]:[])];
+ const importView=['import','movies','series','live'].includes(tab);
+ return <SidebarProvider><Sidebar className="border-0"><SidebarHeader><div className="brand"><div className="brand-mark">X<span>G</span></div><div>XUI <b>Gestor</b><small>CONTROLE & SINCRONIZAÇÃO</small></div></div></SidebarHeader><SidebarContent>{nav.map(group=><SidebarGroup key={group.label}><SidebarGroupLabel>{group.label}</SidebarGroupLabel><SidebarMenu>{group.items.map(([id,label,Icon]:any)=><SidebarMenuItem key={id}><SidebarMenuButton isActive={tab===id} onClick={()=>navigate(id)}><Icon/><span>{label}</span>{id==='import'&&<span className="nav-new">M3U</span>}</SidebarMenuButton></SidebarMenuItem>)}</SidebarMenu></SidebarGroup>)}</SidebarContent><SidebarFooter><div className="account"><span className="avatar">{user?.name?.slice(0,1)||'A'}</span><div><strong>{user?.name||'Seu painel'}</strong><small>{user?.role==='admin'?'Administrador':user?'Área do cliente':'Conecte sua conta'}</small></div><button aria-label={user?'Sair':'Entrar'} onClick={()=>user?action(async()=>{await call('/auth/logout','POST');setToken('');setUser(null);setServers([]);setSources([]);setJobs([]);setClients([]);setInvoices([]);setReferrals(null)}):setLoginOpen(true)}><LogOut size={17}/></button></div></SidebarFooter></Sidebar>
+ <SidebarInset><header className="topbar"><div className="flex items-center gap-3"><SidebarTrigger/><span className="breadcrumb">Workspace <ChevronRight size={14}/> <b>{names[tab]}</b></span></div><div className="flex items-center gap-3"><span className="environment">{user?'Conta conectada':'Configuração inicial'}</span><Button variant="outline" onClick={()=>user?action(()=>load()):setLoginOpen(true)}>{user?<><RefreshCw size={15}/>Atualizar</>:<>Conectar conta <ArrowUpRight size={15}/></>}</Button></div></header>
+ <main className="workspace-content"><div className="page-heading"><div><div className="eyebrow">{importView?'SINCRONIZAÇÃO':tab==='overview'?'SEU CENTRO DE OPERAÇÕES':'XUI GESTOR'}</div><h1>{names[tab]}</h1><p>{tab==='overview'?'Suas fontes, seus servidores. Tudo em um só lugar.':importView?'Configure uma vez. Mantenha seu catálogo atualizado.':tab==='servers'?'Cadastre o servidor, gere o comando e conecte o XUI com uma única execução no SSH.':tab==='billing'?'Seu plano e suas cobranças de acesso ao sistema.':tab==='history'?'Acompanhe o resultado de cada envio ao XUI.':'Gerencie sua operação.'}</p></div>{!importView&&tab==='overview'&&<Button onClick={()=>navigate('import')}><Plus size={17}/>Nova importação</Button>}</div>
+ {!user&&<div className="setup-notice"><ShieldCheck size={21}/><div><strong>Entre para começar a operar</strong><span>O painel está disponível para revisão. Para salvar e sincronizar, instale o serviço e conecte sua conta.</span></div><Button variant="outline" onClick={()=>setLoginOpen(true)}>Entrar <ChevronRight size={16}/></Button></div>}
+ {tab==='overview'&&<><div className="stats">{[{label:'Servidores conectados',n:connected,icon:Server,sub:`${servers.length} cadastrados`},{label:'Fontes M3U',n:sources.length,icon:Link2,sub:`${sources.filter(s=>s.interval_hours>0).length} com AutoSync`},{label:'Importações na fila',n:jobs.filter(j=>['queued','running'].includes(j.status)).length,icon:RefreshCw,sub:'Processadas pelo agente local'},{label:'Precisam de atenção',n:jobs.filter(j=>['failed','review','pending_activation'].includes(j.status)).length,icon:AlertCircle,sub:'Confira o histórico'}].map(s=><div className="stat" key={s.label}><div>{s.label}<s.icon size={19}/></div><strong>{s.n.toString().padStart(2,'0')}</strong><small>{s.sub}</small></div>)}</div><div className="overview-grid"><section className="panel"><div className="panel-heading"><div><h2>Comece sua primeira sincronização</h2><p>Da lista M3U ao catálogo do seu XUI.</p></div><span className="tag">3 etapas</span></div><div className="steps">{[{n:'01',title:'Conecte seu servidor',text:'Cadastre o servidor e configure o agente local.',id:'servers',done:connected>0},{n:'02',title:'Adicione a lista M3U',text:'Escolha o destino, as categorias e os bouquets.',id:'import',done:sources.length>0},{n:'03',title:'Ative o AutoSync',text:'Defina o intervalo das próximas atualizações.',id:'sources',done:sources.some(s=>s.interval_hours>0)}].map(s=><button className="step" onClick={()=>navigate(s.id)} key={s.n}><span className={'step-number '+(s.done?'done':'')}>{s.done?<Check size={19}/>:s.n}</span><div><strong>{s.title}</strong><p>{s.text}</p></div><ChevronRight size={19}/></button>)}</div></section><section className="dark-panel"><div className="dark-icon"><RefreshCw size={28}/></div><span className="eyebrow">AUTOMAÇÃO COM CONTROLE</span><h2>Um catálogo sempre<br/>em movimento.</h2><p>As preferências ficam salvas por fonte. O agente aplica as atualizações no servidor escolhido.</p><div className="dark-feature"><ShieldCheck size={17}/>Credenciais do XUI ficam no servidor</div><div className="dark-feature"><Layers size={17}/>Categorias e bouquets vinculados</div><Button onClick={()=>navigate('import')}>Configurar importação <ArrowUpRight size={16}/></Button></section></div><section className="panel mt-6"><div className="panel-heading"><h2>Atividade recente</h2><Button variant="ghost" onClick={()=>navigate('history')}>Ver histórico <ArrowUpRight size={15}/></Button></div>{jobs.length?<JobTable jobs={jobs.slice(0,5)}/>:<Empty icon={History} title="Nenhuma sincronização por aqui" text="Os resultados aparecerão assim que o agente processar sua primeira fonte."/>}</section></>}
+ {tab==='movies'&&<MovieTransferPanel jobs={jobs} sources={sources} call={call} load={load}/>}
+  {tab==='movies'&&<section className="panel">
+<div className="panel-heading">
+ <div>
+  <h2>Importação de filmes</h2>
+  <p>Leia e analise várias listas antes de enviar ao XUI.</p>
+ </div>
+ <span className="tag">DIRECT AUTOMÁTICO</span>
+</div>
+
+<div className="form-body">
+
+ <Field label="Servidor conectado">
+  <Picker
+   value={server}
+   onChange={s=>{
+    setServer(s);
+    setDestination('');
+    setBouquets([]);
+    setAdultBouquets([]);
+   }}
+   options={servers.map(s=>({
+    value:s.id,
+    label:s.name
+   }))}
+   placeholder="Selecione seu XUI"
+  />
+ </Field>
+
+ <Field label="Destino dentro do XUI">
+  <Picker
+   value={destination}
+   onChange={setDestination}
+   options={(inv.servers||[]).map((s:Row)=>({
+    value:String(s.id),
+    label:s.server_name||'Servidor '+s.id
+   }))}
+   placeholder="Selecione o servidor interno"
+  />
+ </Field>
+
+ <div className="divider"/>
+
+ <h3>Listas M3U</h3>
+
+ {movieUrls.map((u,i)=>
+  <div
+   className="flex gap-2"
+   key={i}
+  >
+   <Input
+    type="url"
+    value={u}
+    placeholder={'URL da lista '+(i+1)}
+    onChange={e=>{
+     const a=[...movieUrls];
+     a[i]=e.target.value;
+     setMovieUrls(a);
+    }}
+   />
+
+   {movieUrls.length>1&&
+    <Button
+     type="button"
+     variant="outline"
+     onClick={()=>
+      setMovieUrls(
+       movieUrls.filter((_,x)=>x!==i)
+      )
+     }
+    >
+     Remover
+    </Button>
+   }
+  </div>
+ )}
+
+ <Button
+  type="button"
+  variant="outline"
+  onClick={()=>
+   setMovieUrls([
+    ...movieUrls,
+    ''
+   ])
+  }
+ >
+  <Plus size={15}/>
+  Adicionar outra lista
+ </Button>
+
+ <div className="divider"/>
+
+ <h3>Filmes duplicados</h3>
+
+ <label className="toggle-row">
+  <div>
+   <strong>Aceitar filmes duplicados</strong>
+   <small>
+    Ligado: envia mesmo que o filme já exista.
+    Desligado: TMDB ID e nome são conferidos antes do envio.
+   </small>
+  </div>
+  <Switch
+   checked={allowDuplicates}
+   onCheckedChange={setAllowDuplicates}
+  />
+ </label>
+
+ <div className="divider"/>
+
+ <h3>Organização das categorias</h3>
+
+ <Field label="Como organizar">
+  <Picker
+   value={categoryMode}
+   onChange={setCategoryMode}
+   options={[
+    {
+     value:'list',
+     label:'Usar categorias da própria lista'
+    },
+    {
+     value:'platform',
+     label:'Separar por plataforma de streaming'
+    }
+   ]}
+  />
+ </Field>
+
+ <p className="muted">
+  Em modo plataforma, o agente consulta o TMDB configurado
+  no próprio XUI e identifica Netflix, Prime Video,
+  Globoplay, Disney+, Max, Paramount+, Apple TV+ e outras.
+ </p>
+
+ <label className="toggle-row">
+  <div>
+   <strong>Criar categorias automaticamente</strong>
+   <small>
+    Se a categoria ainda não existir no XUI,
+    ela será criada durante o envio.
+   </small>
+  </div>
+  <Switch
+   checked={createCats}
+   onCheckedChange={setCreateCats}
+  />
+ </label>
+
+ <div className="divider"/>
+
+ <h3>Bouquets normais</h3>
+
+ <Field label="Enviar filmes normais para">
+  <div className="bouquets">
+   {inv.bouquets?.length
+    ?inv.bouquets.map((b:Row)=>
+     <label key={b.id}>
+      <Checkbox
+       checked={bouquets.includes(b.id)}
+       onCheckedChange={v=>
+        setBouquets(
+         v
+          ?[...bouquets,b.id]
+          :bouquets.filter(x=>x!==b.id)
+        )
+       }
+      />
+      {b.bouquet_name}
+     </label>
+    )
+    :<small>
+      Nenhum bouquet carregado.
+     </small>
+   }
+  </div>
+ </Field>
+
+ <div className="divider"/>
+
+ <h3>Conteúdo adulto</h3>
+
+ <label className="toggle-row">
+  <div>
+   <strong>Permitir conteúdo adulto</strong>
+   <small>
+    Quando desligado, itens identificados como adultos são ignorados.
+   </small>
+  </div>
+  <Switch
+   checked={allowAdult}
+   onCheckedChange={v=>{
+    setAllowAdult(v);
+    if(!v)setAdultBouquets([]);
+   }}
+  />
+ </label>
+
+ {allowAdult&&
+  <Field label="Bouquets exclusivos para conteúdo adulto">
+   <div className="bouquets">
+    {inv.bouquets?.length
+     ?inv.bouquets.map((b:Row)=>
+      <label key={b.id}>
+       <Checkbox
+        checked={adultBouquets.includes(b.id)}
+        onCheckedChange={v=>
+         setAdultBouquets(
+          v
+           ?[...adultBouquets,b.id]
+           :adultBouquets.filter(x=>x!==b.id)
+         )
+        }
+       />
+       {b.bouquet_name}
+      </label>
+     )
+     :<small>
+       Nenhum bouquet carregado.
+      </small>
+    }
+   </div>
+  </Field>
+ }
+
+ {allowAdult&&
+  <p className="muted">
+   Categorias adultas serão criadas separadamente
+   e marcadas no XUI com is_adult=1.
+  </p>
+ }
+
+ <div className="divider"/>
+
+ <h3>Modo do filme</h3>
+
+ <div className="hint">
+  <ShieldCheck size={20}/>
+  <div>
+   <strong>Direct Source obrigatório</strong>
+   <p>
+    Filmes são sempre enviados com direct_source=1
+    e on_demand=0.
+   </p>
+  </div>
+ </div>
+
+ <div className="form-actions">
+  <span>
+   Primeiro faremos somente análise. Nenhum filme será gravado.
+  </span>
+
+  <Button
+   type="button"
+   disabled={
+    busy||
+    !server||
+    !destination||
+    !movieUrls.some(x=>x.trim())
+   }
+   onClick={()=>
+    action(async()=>{
+     const urls=movieUrls
+      .map(x=>x.trim())
+      .filter(Boolean);
+
+     if(
+      allowAdult&&
+      adultBouquets.length===0
+     ){
+      throw Error(
+       'Selecione pelo menos um bouquet para conteúdo adulto.'
+      );
+     }
+
+     for(let i=0;i<urls.length;i++){
+      const r=await call(
+       '/sources',
+       'POST',
+       {
+        name:
+         'Filmes '+(i+1)+' - '+
+         new Date().toLocaleString('pt-BR'),
+        url:urls[i],
+        server_id:server,
+        options:{
+         content_type:'movie',
+         direct_source:true,
+         on_demand:false,
+         server_id:Number(destination),
+         bouquet_ids:bouquets,
+         adult_bouquet_ids:adultBouquets,
+         category_id:null,
+         create_categories:createCats,
+         use_tmdb:true,
+         allow_duplicates:allowDuplicates,
+         category_mode:categoryMode,
+         allow_adult:allowAdult,
+         interval_hours:0
+        }
+       }
+      );
+
+      await call(
+       '/sources/'+r.id+'/run',
+       'POST'
+      );
+     }
+
+     toast.success(
+      urls.length+
+      ' lista(s) enviada(s) para análise.'
+     );
+
+     await load();
+     navigate('history');
+    })
+   }
+  >
+   {busy
+    ?<Loader2 className="animate-spin" size={16}/>
+    :<Search size={16}/>
+   }
+   Analisar listas
+  </Button>
+ </div>
+
+</div>
+</section>}
+
+{importView&&tab!=='movies'&&<div className="import-grid"><section className="panel"><div className="panel-heading"><h2>Configuração da fonte</h2><span className="tag">M3U / M3U8</span></div><form className="form-body" onSubmit={e=>{e.preventDefault();action(async()=>{if(!user){setLoginOpen(true);return}const r=await call('/sources','POST',{name:sourceName,url,server_id:server,options:{content_type:type,direct_source:direct,on_demand:onDemand,server_id:Number(destination),bouquet_ids:bouquets,category_id:category==='auto'?null:Number(category),create_categories:createCats,use_tmdb:tmdb,interval_hours:Number(interval)}});await call('/sources/'+r.id+'/run','POST');toast.success('Fonte salva e importação enfileirada.');await load();navigate('history')})}}><Field label="Nome da fonte"><Input required value={sourceName} onChange={e=>setSourceName(e.target.value)} placeholder="Ex.: Catálogo principal"/></Field><Field label="URL da lista M3U"><Input required type="url" value={url} onChange={e=>setUrl(e.target.value)} placeholder="https://fornecedor.com/lista.m3u"/><small>A URL é armazenada criptografada no serviço.</small></Field><div className="form-row"><Field label="Servidor conectado"><Picker value={server} onChange={s=>{setServer(s);setDestination('');setCategory('auto');setBouquets([])}} options={servers.map(s=>({value:s.id,label:s.name}))} placeholder="Selecione seu XUI"/></Field><Field label="Destino dentro do XUI"><Picker value={destination} onChange={setDestination} options={(inv.servers||[]).map((s:Row)=>({value:String(s.id),label:s.server_name||'Servidor '+s.id}))} placeholder="Selecione o destino"/></Field></div><div className="form-row"><Field label="Tipo de conteúdo"><Picker value={type} onChange={setType} options={[{value:'auto',label:'Detectar pela lista'},{value:'live',label:'Canais ao vivo'},{value:'movie',label:'Filmes'},{value:'series',label:'Séries'}]}/></Field><Field label="Categoria"><Picker value={category} onChange={setCategory} options={[{value:'auto',label:'Usar grupos da lista'},...(inv.categories||[]).filter((c:Row)=>type==='auto'||c.category_type===type).map((c:Row)=>({value:String(c.id),label:c.category_name}))]}/></Field></div><Field label="Bouquets de destino"><div className="bouquets">{inv.bouquets?.length?inv.bouquets.map((b:Row)=><label key={b.id}><Checkbox checked={bouquets.includes(b.id)} onCheckedChange={v=>setBouquets(v?[...bouquets,b.id]:bouquets.filter(x=>x!==b.id))}/>{b.bouquet_name}</label>):<small>Conecte um agente para carregar os bouquets reais.</small>}</div></Field><div className="divider"/><h3>Preferências de envio</h3>{[{label:'Modo direto',text:'Usa a origem diretamente, conforme o campo direct_source.',v:direct,change:(v:boolean)=>{setDirect(v);if(v)setOnDemand(false)}},{label:'On-demand para canais',text:'Ativa sob demanda no vínculo entre canal e servidor.',v:onDemand,change:(v:boolean)=>{setOnDemand(v);if(v)setDirect(false)}},{label:'Criar categorias automaticamente',text:'Usa os grupos da M3U quando não existe categoria correspondente.',v:createCats,change:setCreateCats},{label:'Buscar metadados no TMDB',text:'Utiliza a configuração do próprio XUI para filmes e séries.',v:tmdb,change:setTmdb}].map(s=><label className="toggle-row" key={s.label}><div><strong>{s.label}</strong><small>{s.text}</small></div><Switch checked={s.v} onCheckedChange={s.change}/></label>)}<Field label="Atualização automática"><Picker value={interval} onChange={setSyncInterval} options={[{value:'0',label:'Somente quando eu solicitar'},{value:'1',label:'A cada hora'},{value:'6',label:'A cada 6 horas'},{value:'12',label:'A cada 12 horas'},{value:'24',label:'Diariamente'}]}/></Field><div className="form-actions"><span>Configurações salvas por fonte.</span><Button type="submit" disabled={busy||!server||!destination}>{busy?<Loader2 className="animate-spin" size={16}/>:<Play size={16}/>}Salvar e sincronizar</Button></div></form></section><div><section className="panel"><div className="panel-heading"><h2>Inspecionar uma lista</h2></div><div className="form-body"><label className="dropzone"><Upload size={28}/><strong>Selecione um arquivo M3U</strong><span>Prévia local · até 20 MB</span><input className="sr-only" type="file" accept=".m3u,.m3u8,.txt" onChange={async e=>{const f=e.target.files?.[0];if(!f)return;if(f.size>20*1024*1024){toast.error('Use arquivo de até 20 MB.');return}try{setPreview(parsePreview(await f.text()));setFilename(f.name)}catch{toast.error('Não foi possível ler a lista.')}}}/></label><p className="muted">A inspeção não envia o arquivo ao servidor. A sincronização usa a URL configurada ao lado.</p>{filename&&<><strong className="file-name">{filename}</strong><div className="preview-count">{preview.length}<span>itens identificados</span></div><div className="mini-counts">{['Canal','Filme','Série','Revisar'].map(t=><div key={t}><b>{preview.filter(p=>p.type===t).length}</b><span>{t}</span></div>)}</div></>}</div></section><div className="hint"><ShieldCheck size={20}/><div><strong>Sem adivinhações no catálogo</strong><p>Itens ambíguos e correspondências TMDB incertas são sinalizados para revisão.</p></div></div></div></div>}
+ {importView&&preview.length>0&&<section className="panel mt-6"><div className="panel-heading"><h2>Prévia do arquivo</h2><Input className="max-w-64" placeholder="Buscar na prévia" value={query} onChange={e=>setQuery(e.target.value)}/></div><Table><TableHeader><TableRow><TableHead>Nome</TableHead><TableHead>Grupo</TableHead><TableHead>Tipo estimado</TableHead></TableRow></TableHeader><TableBody>{preview.filter(p=>p.name.toLowerCase().includes(query.toLowerCase())).slice(0,100).map((p,i)=><TableRow key={i}><TableCell>{p.name}</TableCell><TableCell>{p.category}</TableCell><TableCell><Status value={p.type}/></TableCell></TableRow>)}</TableBody></Table><p className="muted px-6 py-3">Exibindo até 100 itens. O agente faz a validação definitiva.</p></section>}
+ {tab==='sources'&&<section className="panel"><div className="panel-heading"><h2>Fontes cadastradas</h2><Button onClick={()=>navigate('import')}><Plus size={16}/>Adicionar fonte</Button></div>{sources.length?<Table><TableHeader><TableRow>{['Fonte','Tipo','AutoSync','Último envio',''].map(x=><TableHead key={x}>{x}</TableHead>)}</TableRow></TableHeader><TableBody>{sources.map(s=><TableRow key={s.id}><TableCell><b>{s.name}</b></TableCell><TableCell>{s.options.content_type}</TableCell><TableCell>{s.interval_hours?'A cada '+s.interval_hours+'h':'Manual'}</TableCell><TableCell>{date(s.last_run)}</TableCell><TableCell><Button variant="outline" disabled={busy} onClick={()=>action(async()=>{await call('/sources/'+s.id+'/run','POST');await load();toast.success('Importação enfileirada.')})}><RefreshCw size={15}/>Sincronizar</Button></TableCell></TableRow>)}</TableBody></Table>:<Empty icon={Link2} title="Adicione sua primeira fonte" text="Cada lista mantém suas próprias configurações de envio."/>}</section>}
+ {tab==='history'&&<section className="panel"><div className="panel-heading"><h2>Últimas 100 execuções</h2></div>{jobs.length?<JobTable jobs={jobs}/>:<Empty icon={History} title="Ainda não há execuções" text="Cadastre uma fonte e solicite a primeira sincronização."/>}</section>}
+ {tab==='servers'&&<><section className="panel"><div className="panel-heading"><h2>Adicionar servidor XUI</h2><span className="tag">1 comando</span></div><form className="form-body" onSubmit={e=>{e.preventDefault();const f=new FormData(e.currentTarget);action(async()=>{const r=await call('/servers','POST',{name:f.get('name')});setConnectingServer(r.id);setNewToken(r.token);await load();toast.success('Servidor cadastrado. Agora copie o comando de conexão.')})}}><Field label="Nome do servidor"><Input name="name" required minLength={2} placeholder="Ex.: XUI principal"/></Field><p className="muted">Cadastre o servidor e o sistema vai gerar um único comando. Execute esse comando como root no servidor onde o XUI One já está instalado. O agente acessará o MySQL localmente e falará com esta API por HTTPS.</p><Button disabled={busy||!user}><Plus size={16}/>Gerar comando</Button></form></section><div className="server-grid">{servers.map(s=><section className="panel server-card" key={s.id}><Server size={26}/><h2>{s.name}</h2><Status value={s.heartbeat>Date.now()/1000-120?'Conectado':'Aguardando execução'}/><p>Último contato: {date(s.heartbeat)}</p><p>TMDB: {s.inventory.tmdb_configured?'Configurado no XUI':'Não identificado'}</p><p>Ativação: {s.inventory.activation_configured?'Comando local configurado':'Pendente de validação'}</p><Button type="button" variant="outline" className="mt-3 w-full text-red-600 border-red-200 hover:bg-red-50 hover:text-red-700" disabled={busy} onClick={()=>{const online=s.heartbeat>Date.now()/1000-120;const msg=online?`Excluir "${s.name}"? O servidor será removido do painel e o agente deixará de ser autorizado. Fontes e histórico ligados a ele também serão removidos do XUI Gestor. Isso NÃO apaga o conteúdo já existente no XUI.`:`Excluir "${s.name}"? Este cadastro será removido do painel.`;if(!window.confirm(msg))return;action(async()=>{await call('/servers/'+s.id,'DELETE');if(server===s.id){setServer('');setDestination('')}await load();toast.success('Servidor removido com sucesso.')})}}><Trash2 size={15}/>Excluir servidor</Button></section>)}</div></>}
+ {tab==='billing'&&<><div className="plan-grid">{plans.map(p=><section className="panel plan-card" key={p.id}><span className="eyebrow">ACESSO AO SISTEMA</span><h2>{p.name}</h2><div className="price">{money(p.price_cents)}<small> / {p.days} dias</small></div><p>{p.server_limit} servidor(es) conectado(s)</p><Button disabled={busy||!user} onClick={()=>action(async()=>{await call('/invoices','POST',{plan_id:p.id});await load();toast.success('Consulte a cobrança abaixo.')})}>Gerar cobrança <ArrowUpRight size={16}/></Button></section>)}</div><section className="panel mt-6"><div className="panel-heading"><h2>Minhas cobranças</h2><span>Vigência: {user?.expires?date(user.expires):'Sem assinatura ativa'}</span></div>{invoices.length?<Table><TableHeader><TableRow><TableHead>Valor</TableHead><TableHead>Vencimento</TableHead><TableHead>Status</TableHead><TableHead>Pagamento</TableHead></TableRow></TableHeader><TableBody>{invoices.map(i=><TableRow key={i.id}><TableCell>{money(i.amount_cents)}</TableCell><TableCell>{date(i.due)}</TableCell><TableCell><Status value={i.status}/></TableCell><TableCell>{i.payment_url?<a className="text-link" href={i.payment_url} target="_blank" rel="noreferrer">Abrir cobrança ↗</a>:'Aguardando provedor'}</TableCell></TableRow>)}</TableBody></Table>:<Empty icon={Wallet} title="Nenhuma cobrança" text={plans.length?'Escolha um plano para gerar uma cobrança.':'O administrador ainda não publicou os planos.'}/>}</section></>}
+ {tab==='referrals'&&<section className="panel"><div className="panel-heading"><h2>Seu programa de indicações</h2><Gift size={22}/></div><div className="form-body"><p>Compartilhe seu código. A recompensa é creditada após o primeiro pagamento confirmado do indicado, conforme a regra definida pelo administrador.</p><div className="referral-code">{referrals?.code||'Entre na sua conta'}<Button variant="outline" disabled={!referrals} onClick={()=>navigator.clipboard.writeText(referrals?.code||'').then(()=>toast.success('Código copiado.')).catch(()=>toast.error('Não foi possível copiar.'))}><Copy size={16}/>Copiar código</Button></div><div className="stats two"><div className="stat"><div>Pessoas indicadas</div><strong>{referrals?.count||0}</strong></div><div className="stat"><div>Dias recebidos</div><strong>{referrals?.credits?.reduce((n:number,c:Row)=>n+c.days,0)||0}</strong></div></div></div></section>}
+ {tab==='clients'&&<section className="panel"><div className="panel-heading"><h2>Clientes e acesso</h2><span className="tag">ADM</span></div>{clients.length?<Table><TableHeader><TableRow>{['Cliente','E-mail','Vigência','Acesso'].map(x=><TableHead key={x}>{x}</TableHead>)}</TableRow></TableHeader><TableBody>{clients.map(c=><TableRow key={c.id}><TableCell>{c.name}</TableCell><TableCell>{c.email}</TableCell><TableCell>{date(c.expires)}</TableCell><TableCell><Status value={c.active?'Ativo':'Suspenso / sem plano'}/>{c.role!=='admin'&&<Button variant="ghost" className="ml-2" onClick={()=>setEditClient(c)}>Gerenciar</Button>}</TableCell></TableRow>)}</TableBody></Table>:<Empty icon={Users} title="Seus clientes aparecerão aqui" text="Entre como administrador para consultar as contas e assinaturas."/>}</section>}
+ {tab==='plans'&&<section className="panel"><div className="panel-heading"><h2>Tabela de valores</h2><span className="tag">ADM</span></div><form className="form-body" onSubmit={e=>{e.preventDefault();const f=new FormData(e.currentTarget);action(async()=>{await call('/admin/plans','POST',{name:f.get('name'),price_cents:Math.round(Number(f.get('price'))*100),days:Number(f.get('days')),server_limit:Number(f.get('limit'))});await load();toast.success('Plano criado.')})}}><div className="form-row"><Field label="Nome do plano"><Input name="name" required placeholder="Ex.: Profissional"/></Field><Field label="Preço (R$)"><Input name="price" type="number" min="1" step="0.01" required placeholder="Defina seu valor"/></Field></div><div className="form-row"><Field label="Duração em dias"><Input name="days" type="number" min="1" max="366" defaultValue="30" required/></Field><Field label="Limite de servidores"><Input name="limit" type="number" min="1" defaultValue="1" required/></Field></div><Button disabled={busy||user?.role!=='admin'}><Plus size={16}/>Criar plano</Button></form>{plans.length>0&&<Table><TableHeader><TableRow><TableHead>Plano</TableHead><TableHead>Preço</TableHead><TableHead>Duração</TableHead><TableHead>Servidores</TableHead></TableRow></TableHeader><TableBody>{plans.map(p=><TableRow key={p.id}><TableCell>{p.name}</TableCell><TableCell>{money(p.price_cents)}</TableCell><TableCell>{p.days} dias</TableCell><TableCell>{p.server_limit} <Button variant="ghost" onClick={()=>setEditPlan(p)}>Editar</Button></TableCell></TableRow>)}</TableBody></Table>}</section>}
+ {tab==='settings'&&<div className="overview-grid"><section className="panel"><div className="panel-heading"><h2>Regra de indicação</h2></div><form className="form-body" onSubmit={e=>{e.preventDefault();const f=new FormData(e.currentTarget);action(async()=>{await call('/admin/referral','POST',{days:Number(f.get('days'))});await load();toast.success('Regra atualizada.')})}}><Field label="Dias de bônus por primeiro pagamento"><Input name="days" type="number" min="0" max="366" key={settings.referral_days} defaultValue={settings.referral_days||0}/></Field><p className="muted">Use zero para desativar. Pagamentos repetidos não geram bônus duplicado.</p><Button disabled={busy||user?.role!=='admin'}>Salvar regra</Button></form></section><section className="panel"><div className="panel-heading"><h2>Integrações do serviço</h2></div><div className="form-body"><div className="integration"><Wallet/><div><strong>Pagamento</strong><p>{settings.payments_configured?'Contrato de webhook configurado; validar adaptador do provedor.':'Aguardando escolha e configuração do provedor.'}</p></div></div><div className="integration"><FileText/><div><strong>Avisos por e-mail</strong><p>{settings.email_configured?'SMTP configurado no serviço.':'Configure o SMTP para enviar avisos de cobrança.'}</p></div></div><div className="hint"><AlertCircle size={20}/><p>As chaves secretas são configuradas no servidor da API. O painel não armazena credenciais de pagamento.</p></div></div></section></div>}
+ <footer className="page-footer"><span>XUI Gestor · versão inicial 0.1</span><span>Integração XUI em validação</span></footer></main></SidebarInset>
+ <Dialog open={loginOpen} onOpenChange={setLoginOpen}><DialogContent><DialogHeader><DialogTitle>{register?'Criar conta':'Conectar sua conta'}</DialogTitle><DialogDescription>Use o endereço HTTPS do serviço instalado na sua VPS.</DialogDescription></DialogHeader><form className="login-form" onSubmit={e=>{e.preventDefault();const f=new FormData(e.currentTarget);action(async()=>{if(register){await call('/auth/register','POST',{name:f.get('name'),email:f.get('email'),password:f.get('password'),referral:f.get('referral')||''});toast.success('Conta criada. Escolha um plano para ativar o acesso.')}const r=await call('/auth/login','POST',{email:f.get('email'),password:f.get('password')});setToken(r.token);await load(r.token);setLoginOpen(false)})}}>{register&&<Field label="Seu nome"><Input name="name" required minLength={2}/></Field>}<Field label="E-mail"><Input name="email" type="email" required autoComplete="username"/></Field><Field label="Senha"><Input name="password" type="password" required minLength={register?12:1} autoComplete={register?'new-password':'current-password'}/></Field>{register&&<Field label="Código de indicação (opcional)"><Input name="referral"/></Field>}<Button disabled={busy} type="submit">{busy?<Loader2 className="animate-spin"/>:register?'Criar conta e entrar':'Entrar'}</Button><Button type="button" variant="ghost" onClick={()=>setRegister(!register)}>{register?'Já tenho uma conta':'Criar uma conta de cliente'}</Button></form></DialogContent></Dialog>
+ <Dialog open={!!editClient} onOpenChange={()=>setEditClient(null)}><DialogContent><DialogHeader><DialogTitle>Gerenciar acesso</DialogTitle><DialogDescription>{editClient?.email}</DialogDescription></DialogHeader>{editClient&&<form className="login-form" onSubmit={e=>{e.preventDefault();const f=new FormData(e.currentTarget);action(async()=>{await call('/admin/clients/'+editClient.id,'POST',{plan_id:f.get('plan'),expires:Math.floor(new Date(String(f.get('expires'))+'Z').getTime()/1000),blocked:f.get('blocked')==='on'});setEditClient(null);await load();toast.success('Acesso atualizado.')})}}><Field label="Plano"><Select name="plan" defaultValue={editClient.plan_id||undefined} required><SelectTrigger className="w-full"><SelectValue placeholder="Selecione"/></SelectTrigger><SelectContent>{plans.map(p=><SelectItem key={p.id} value={p.id}>{p.name}</SelectItem>)}</SelectContent></Select></Field><Field label="Vigência até (horário UTC)"><Input name="expires" type="datetime-local" required defaultValue={new Date((editClient.expires||Date.now()/1000)*1000).toISOString().slice(0,16)}/></Field><label className="flex gap-3 items-center"><Checkbox name="blocked" defaultChecked={!!editClient.blocked}/>Bloqueio administrativo</label><p className="muted">O pagamento não remove um bloqueio administrativo. O vencimento normal é reativado por pagamento confirmado.</p><Button disabled={busy}>Salvar acesso</Button></form>}</DialogContent></Dialog>
+ <Dialog open={!!editPlan} onOpenChange={()=>setEditPlan(null)}><DialogContent><DialogHeader><DialogTitle>Editar plano</DialogTitle><DialogDescription>Novas cobranças usarão os novos valores. Cobranças já emitidas mantêm o valor original.</DialogDescription></DialogHeader>{editPlan&&<form className="login-form" onSubmit={e=>{e.preventDefault();const f=new FormData(e.currentTarget);action(async()=>{await call('/admin/plans/'+editPlan.id,'POST',{name:f.get('name'),price_cents:Math.round(Number(f.get('price'))*100),days:Number(f.get('days')),server_limit:Number(f.get('limit'))});setEditPlan(null);await load();toast.success('Plano atualizado.')})}}><Field label="Nome"><Input required name="name" defaultValue={editPlan.name}/></Field><Field label="Preço (R$)"><Input required name="price" type="number" min="1" step="0.01" defaultValue={editPlan.price_cents/100}/></Field><Field label="Duração em dias"><Input required name="days" type="number" min="1" max="366" defaultValue={editPlan.days}/></Field><Field label="Servidores"><Input required name="limit" type="number" min="1" max="1000" defaultValue={editPlan.server_limit}/></Field><Button disabled={busy}>Salvar plano</Button></form>}</DialogContent></Dialog>
+ <Dialog open={!!newToken} onOpenChange={()=>setNewToken('')}><DialogContent><DialogHeader><DialogTitle>Conectar servidor XUI</DialogTitle><DialogDescription>Copie o comando abaixo e execute como root no servidor onde o XUI One já está instalado. O token desse comando é de uso único e será substituído automaticamente no primeiro registro.</DialogDescription></DialogHeader><code className="token">{installCommand}</code><Button disabled={!installCommand} onClick={()=>navigator.clipboard.writeText(installCommand).then(()=>toast.success('Comando copiado.')).catch(()=>toast.error('Copie o comando manualmente.'))}><Copy size={16}/>Copiar comando</Button></DialogContent></Dialog><Toaster richColors position="top-right"/></SidebarProvider>
+}
+
+function MovieTransferPanel({jobs,sources,call,load}:any){
+
+ const fontes=new Map(
+  sources.map(
+   (s:Row)=>[
+    s.id,
+    s
+   ]
+  )
+ );
+
+ const filmes=jobs.filter((j:Row)=>{
+  const fonte=fontes.get(
+   j.source_id
+  );
+
+  const tipo=
+   j.result?.content_type
+   ||
+   fonte?.options?.content_type;
+
+  return tipo==='movie';
+ });
+
+ if(!filmes.length){
+  return <section className="panel mb-6">
+   <div className="panel-heading">
+    <div>
+     <h2>Envios de filmes</h2>
+     <p>
+      Quando iniciar um envio, o progresso aparecerá aqui.
+     </p>
+    </div>
+    <span className="tag">
+     MODO TURBO
+    </span>
+   </div>
+  </section>
+ }
+
+ const resumo=(j:Row)=>{
+  const r=j.result||{};
+
+  return [
+   'WEBSTREAM - RESUMO DO ENVIO DE FILMES',
+   '',
+   'Total: '+(r.total||0),
+   'Processados: '+(r.checked||0),
+   'Novos enviados: '+(r.created||0),
+   'Atualizados: '+(r.updated||0),
+   'Duplicados ignorados: '+(r.skipped||0),
+   'Duplicados encontrados: '+(r.duplicates_found||0),
+   'Adultos encontrados: '+(r.adult_found||0),
+   'Adultos ignorados: '+(r.adult_skipped||0),
+   'Pendências: '+(r.review||0),
+   '',
+   'Status: '+(
+    j.status==='completed'
+     ?'Concluído'
+     :j.status==='pending_activation'
+     ?'Conteúdo enviado'
+     :j.status==='cancelled'
+     ?'Encerrado'
+     :j.status==='failed'
+     ?'Falhou'
+     :j.status
+   )
+  ].join('\n');
+ };
+
+ const compartilhar=(
+  rede:string,
+  j:Row
+ )=>{
+
+  const texto=resumo(j);
+
+  if(rede==='whatsapp'){
+
+   window.open(
+    'https://wa.me/?text='+
+    encodeURIComponent(texto),
+    '_blank',
+    'noopener,noreferrer'
+   );
+
+  }else{
+
+   window.open(
+    'https://t.me/share/url?url='+
+    encodeURIComponent(
+     window.location.origin
+    )+
+    '&text='+
+    encodeURIComponent(texto),
+    '_blank',
+    'noopener,noreferrer'
+   );
+  }
+ };
+
+ return <section className="panel mb-6">
+
+  <div className="panel-heading">
+   <div>
+    <h2>Envios de filmes</h2>
+    <p>
+     O andamento fica salvo mesmo se você sair desta página.
+    </p>
+   </div>
+
+   <span className="tag">
+    MODO TURBO
+   </span>
+  </div>
+
+  <div className="form-body gap-4">
+
+   {filmes.slice(0,8).map((j:Row)=>{
+
+    const r=j.result||{};
+
+    const total=Number(
+     r.total||0
+    );
+
+    const processados=Number(
+     r.checked||0
+    );
+
+    const percentual=total>0
+     ?Math.min(
+       100,
+       Math.round(
+        processados*100/total
+       )
+      )
+     :0;
+
+    const ativo=[
+     'queued',
+     'running'
+    ].includes(j.status);
+
+    const titulo=
+     j.status==='queued'
+      ?'Aguardando início'
+      :j.status==='running'
+      ?r.stage||'Enviando filmes'
+      :j.status==='cancelled'
+      ?'Envio encerrado'
+      :j.status==='failed'
+      ?'Falha no envio'
+      :r.stage||'Envio finalizado';
+
+    return <div
+     key={j.id}
+     className="rounded-xl border bg-white p-5 shadow-sm"
+    >
+
+     <div className="flex items-start justify-between gap-4">
+
+      <div>
+       <div className="flex items-center gap-2">
+
+        {ativo&&
+         <Loader2
+          size={18}
+          className="animate-spin"
+         />
+        }
+
+        <strong className="text-base">
+         {titulo}
+        </strong>
+
+       </div>
+
+       <p className="muted mt-1">
+        Execução {j.id.slice(0,8)}
+       </p>
+      </div>
+
+      <span className="tag">
+       {percentual}%
+      </span>
+
+     </div>
+
+     <div className="mt-4 h-3 w-full overflow-hidden rounded-full bg-slate-100">
+      <div
+       className="h-full rounded-full bg-red-500 transition-all duration-500"
+       style={{
+        width:percentual+'%'
+       }}
+      />
+     </div>
+
+     <div className="grid grid-cols-2 md:grid-cols-5 gap-3 mt-5">
+
+      <div className="rounded-lg border p-3">
+       <small className="muted">
+        Total
+       </small>
+       <div className="text-xl font-semibold">
+        {total||'—'}
+       </div>
+      </div>
+
+      <div className="rounded-lg border p-3">
+       <small className="muted">
+        Processados
+       </small>
+       <div className="text-xl font-semibold">
+        {processados}
+       </div>
+      </div>
+
+      <div className="rounded-lg border p-3">
+       <small className="muted">
+        Enviados
+       </small>
+       <div className="text-xl font-semibold">
+        {r.created||0}
+       </div>
+      </div>
+
+      <div className="rounded-lg border p-3">
+       <small className="muted">
+        Atualizados
+       </small>
+       <div className="text-xl font-semibold">
+        {r.updated||0}
+       </div>
+      </div>
+
+      <div className="rounded-lg border p-3">
+       <small className="muted">
+        Duplicados
+       </small>
+       <div className="text-xl font-semibold">
+        {r.skipped||0}
+       </div>
+      </div>
+
+     </div>
+
+     {ativo&&r.current_item&&
+      <div className="mt-5 rounded-xl border bg-slate-50 p-4">
+
+       <div className="flex items-center gap-3">
+
+        <Loader2
+         size={20}
+         className="animate-spin"
+        />
+
+        <div>
+         <small className="muted">
+          Enviando agora
+         </small>
+
+         <div className="font-semibold">
+          {r.current_item}
+         </div>
+
+         {r.current_category&&
+          <small className="muted">
+           {r.current_category}
+          </small>
+         }
+
+        </div>
+
+       </div>
+
+      </div>
+     }
+
+     {r.recent_items?.length>0&&
+      <details className="mt-4">
+
+       <summary className="text-link cursor-pointer">
+        Ver últimos filmes processados
+       </summary>
+
+       <div className="mt-3 space-y-2">
+
+        {r.recent_items
+         .slice()
+         .reverse()
+         .map(
+          (x:Row,i:number)=>
+           <div
+            key={i}
+            className="flex justify-between gap-4 rounded-lg border px-3 py-2"
+           >
+
+            <span>
+             {x.name}
+            </span>
+
+            <small className="muted">
+             {x.status}
+            </small>
+
+           </div>
+         )}
+
+       </div>
+
+      </details>
+     }
+
+     {r.message&&
+      <p className="job-message mt-4">
+       {r.message}
+      </p>
+     }
+
+     <div className="flex flex-wrap gap-2 mt-5">
+
+      {ativo&&
+       <Button
+        type="button"
+        variant="outline"
+        className="text-red-600 border-red-200"
+        onClick={async()=>{
+
+         if(!window.confirm(
+          'Encerrar este envio? Os filmes já enviados permanecerão no XUI e nenhum novo filme será processado.'
+         )){
+          return;
+         }
+
+         try{
+
+          await call(
+           '/jobs/'+j.id+'/cancel',
+           'POST'
+          );
+
+          await load();
+
+          toast.success(
+           'Envio encerrado.'
+          );
+
+         }catch(e){
+
+          toast.error(
+           (e as Error).message
+          );
+         }
+        }}
+       >
+        <AlertCircle size={15}/>
+        Encerrar envio
+       </Button>
+      }
+
+      {!ativo&&
+       <>
+        <Button
+         type="button"
+         variant="outline"
+         onClick={()=>
+          compartilhar(
+           'whatsapp',
+           j
+          )
+         }
+        >
+         WhatsApp
+        </Button>
+
+        <Button
+         type="button"
+         variant="outline"
+         onClick={()=>
+          compartilhar(
+           'telegram',
+           j
+          )
+         }
+        >
+         Telegram
+        </Button>
+
+        <Button
+         type="button"
+         variant="outline"
+         onClick={()=>
+          navigator.clipboard
+           .writeText(
+            resumo(j)
+           )
+           .then(()=>
+            toast.success(
+             'Resumo copiado.'
+            )
+           )
+        >
+         <Copy size={15}/>
+         Copiar resumo
+        </Button>
+       </>
+      }
+
+     </div>
+
+    </div>
+   })}
+
+  </div>
+
+ </section>
+}
+
+function JobTable({jobs}:{jobs:Row[]}){
+ const tipo=(j:Row)=>{
+  const t=j.result?.content_type;
+  return t==='movie'
+   ?'Filmes'
+   :t==='series'
+   ?'Séries'
+   :t==='live'
+   ?'Canais ao vivo'
+   :'Importação M3U';
+ };
+
+ const resumo=(j:Row)=>{
+  const r=j.result||{};
+  const linhas=[
+   'WEBSTREAM - RESUMO DO ENVIO',
+   '',
+   'Tipo: '+tipo(j),
+   'Status: '+(
+    j.status==='completed'
+     ?'Concluído'
+     :j.status==='review'
+     ?'Concluído com revisão'
+     :j.status==='pending_activation'
+     ?'Enviado ao XUI'
+     :j.status==='failed'
+     ?'Falhou'
+     :j.status
+   ),
+   'Verificados: '+(r.checked||0),
+   'Novos enviados: '+(r.created||0),
+   'Atualizados: '+(r.updated||0),
+   'Duplicados ignorados: '+(r.skipped||0),
+   'Adultos ignorados: '+(r.adult_skipped||0),
+   'Pendências: '+(r.review||0)
+  ];
+
+  if(r.duplicates_found!==undefined)
+   linhas.push(
+    'Duplicados encontrados: '+(r.duplicates_found||0)
+   );
+
+  if(r.adult_found!==undefined)
+   linhas.push(
+    'Conteúdo adulto encontrado: '+(r.adult_found||0)
+   );
+
+  return linhas.join('\n');
+ };
+
+ const compartilhar=(rede:string,j:Row)=>{
+  const texto=resumo(j);
+
+  if(rede==='whatsapp'){
+   window.open(
+    'https://wa.me/?text='+
+    encodeURIComponent(texto),
+    '_blank',
+    'noopener,noreferrer'
+   );
+  }else{
+   window.open(
+    'https://t.me/share/url?url='+
+    encodeURIComponent(window.location.origin)+
+    '&text='+
+    encodeURIComponent(texto),
+    '_blank',
+    'noopener,noreferrer'
+   );
+  }
+ };
+
+ return <Table>
+  <TableHeader>
+   <TableRow>
+    <TableHead>Execução</TableHead>
+    <TableHead>Status</TableHead>
+    <TableHead>Resultado</TableHead>
+    <TableHead>Data</TableHead>
+   </TableRow>
+  </TableHeader>
+
+  <TableBody>
+   {jobs.map(j=>{
+    const r=j.result||{};
+    const finalizado=!['queued','running'].includes(j.status);
+
+    return <TableRow key={j.id}>
+
+     <TableCell>
+      <b>{tipo(j)}</b>
+      <small className="block muted">
+       {j.id.slice(0,8)}
+      </small>
+     </TableCell>
+
+     <TableCell>
+      <Status value={j.status}/>
+     </TableCell>
+
+     <TableCell>
+
+      <div>
+       {r.checked||0} verificados
+       {' · '}
+       {r.created||0} enviados
+       {' · '}
+       {r.updated||0} atualizados
+      </div>
+
+      {j.status==='running'&&r.current_item&&
+       <div className="hint mt-2">
+        <Loader2
+         className="animate-spin"
+         size={17}
+        />
+        <div>
+         <strong>
+          Enviando agora
+         </strong>
+         <p>
+          {r.current_item}
+          {r.current_category
+           ?' · '+r.current_category
+           :''
+          }
+         </p>
+        </div>
+       </div>
+      }
+
+      {r.recent_items?.length>0&&
+       <details className="mt-2">
+        <summary className="text-link">
+         Ver últimos itens processados
+        </summary>
+
+        {r.recent_items.map(
+         (x:Row,i:number)=>
+          <p
+           className="job-message"
+           key={i}
+          >
+           {x.status}: {x.name}
+           {x.category
+            ?' · '+x.category
+            :''
+           }
+          </p>
+        )}
+       </details>
+      }
+
+      {r.message&&
+       <p className="job-message">
+        {r.message}
+       </p>
+      }
+
+      {r.issues?.length>0&&
+       <details>
+        <summary className="text-link">
+         Ver {r.review||r.issues.length} pendências
+        </summary>
+
+        {r.issues.map(
+         (x:Row,i:number)=>
+          <p
+           className="job-message"
+           key={i}
+          >
+           {x.name}: {x.reason}
+          </p>
+        )}
+       </details>
+      }
+
+      {finalizado&&
+       <div className="flex flex-wrap gap-2 mt-3">
+
+        <Button
+         type="button"
+         variant="outline"
+         onClick={()=>
+          compartilhar(
+           'whatsapp',
+           j
+          )
+         }
+        >
+         WhatsApp
+        </Button>
+
+        <Button
+         type="button"
+         variant="outline"
+         onClick={()=>
+          compartilhar(
+           'telegram',
+           j
+          )
+         }
+        >
+         Telegram
+        </Button>
+
+        <Button
+         type="button"
+         variant="outline"
+         onClick={()=>
+          navigator.clipboard
+           .writeText(
+            resumo(j)
+           )
+           .then(()=>
+            toast.success(
+             'Resumo copiado.'
+            )
+           )
+         }
+        >
+         <Copy size={15}/>
+         Copiar resumo
+        </Button>
+
+       </div>
+      }
+
+     </TableCell>
+
+     <TableCell>
+      {date(j.created)}
+     </TableCell>
+
+    </TableRow>
+   })}
+  </TableBody>
+ </Table>
+}
+

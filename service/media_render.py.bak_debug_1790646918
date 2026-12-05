@@ -1,0 +1,915 @@
+"""Banners PNG e vídeos MP4 locais, sem serviços externos de geração."""
+import base64, io, math, subprocess, json, time, hmac, hashlib, urllib.request, urllib.error
+from pathlib import Path
+from PIL import Image, ImageDraw, ImageFont, ImageFilter
+import httpx
+
+FORMATS={'story':(1080,1920),'feed':(1080,1350),'square':(1080,1080),'landscape':(1920,1080)}
+FONT_DIR=Path(__file__).with_name('media_fonts')
+
+def font(size,bold=False):
+    p=FONT_DIR/('DejaVuSans-Bold.ttf' if bold else 'DejaVuSans.ttf')
+    if not p.exists(): p=Path('/usr/share/fonts/truetype/dejavu')/p.name
+    return ImageFont.truetype(str(p),int(size))
+
+def color(s): return tuple(int(s[i:i+2],16) for i in (1,3,5))
+def mix(a,b,amount): return tuple(int(x*(1-amount)+y*amount) for x,y in zip(a,b))
+def fit(draw,text,size,width,bold=False):
+    text=str(text or '')
+    while size>16 and draw.textlength(text,font=font(size,bold))>width: size-=1
+    f=font(size,bold)
+    while draw.textlength(text,font=f)>width and len(text)>1: text=text[:-2]+'…'
+    return text,f
+
+def logo_image(value):
+    if not value: return None
+    try:
+        with Image.open(io.BytesIO(base64.b64decode(value))) as im: return im.convert('RGBA')
+    except Exception: return None
+
+def team_badge(team_id,cache):
+    if not team_id or not str(team_id).isdigit(): return None
+    p=cache/(str(int(team_id))+'.png'); cache.mkdir(parents=True,exist_ok=True)
+    try:
+        if not p.exists():
+            with httpx.Client(timeout=8,follow_redirects=False,trust_env=False) as c:
+                with c.stream('GET',f'https://media.api-sports.io/football/teams/{int(team_id)}.png') as r:
+                    r.raise_for_status(); raw=bytearray()
+                    for b in r.iter_bytes():
+                        raw.extend(b)
+                        if len(raw)>1024*1024: return None
+            with Image.open(io.BytesIO(raw)) as im:
+                if im.width*im.height>2000000: return None
+                im=im.convert('RGBA'); im.thumbnail((160,160)); im.save(p,'PNG')
+        with Image.open(p) as im: return im.convert('RGBA')
+    except Exception: return None
+
+def background(draw,W,H,bg,accent,lighting,overlay):
+    """Cria uma atmosfera de estádio em camadas, sem depender de imagens externas."""
+    for y in range(H):
+        t=y/max(H-1,1)
+        top=mix(bg,(4,10,23),.28)
+        bottom=mix(bg,(255,255,255),.07 if lighting=='soft' else .02)
+        draw.line((0,y,W,y),fill=mix(top,bottom,t))
+    glow=Image.new('RGBA',(W,H),(0,0,0,0)); g=ImageDraw.Draw(glow)
+    if lighting=='neon':
+        g.ellipse((-W*.22,-H*.08,W*.52,H*.54),fill=(*accent,72))
+        g.ellipse((W*.47,-H*.15,W*1.24,H*.48),fill=(111,72,255,58))
+    elif lighting=='soft':
+        g.ellipse((W*.33,-H*.18,W*1.25,H*.55),fill=(*accent,45))
+    else:
+        g.ellipse((W*.48,-H*.22,W*1.28,H*.39),fill=(*accent,58))
+        for x in (W*.08,W*.34,W*.67,W*.93):
+            g.polygon([(x-42,0),(x+42,0),(x+W*.12,H*.54),(x-W*.12,H*.54)],fill=(*accent,30))
+    glow=glow.filter(ImageFilter.GaussianBlur(max(14,int(W*.025))))
+    draw._image.alpha_composite(glow) if hasattr(draw,'_image') else None
+    if overlay:
+        line=mix(bg,accent,.24); horizon=int(H*.78)
+        draw.rectangle((0,horizon,W,H),fill=mix(bg,(10,74,48),.18))
+        draw.line((0,horizon,W,horizon),fill=line,width=3)
+        for x in range(-W,W*2,max(1,W//7)): draw.line((W//2,horizon,x,H),fill=line,width=1)
+        draw.ellipse((W*.39,horizon+H*.07,W*.61,horizon+H*.30),outline=line,width=2)
+        draw.line((W*.5,horizon,W*.5,H),fill=line,width=2)
+
+def paste_badge(im,badge,cx,cy,size):
+    if badge is None: return False
+    badge=badge.copy(); badge.thumbnail((size,size))
+    plate=Image.new('RGBA',(size+24,size+24),(0,0,0,0)); p=ImageDraw.Draw(plate)
+    p.ellipse((3,5,size+21,size+23),fill=(0,0,0,55))
+    p.ellipse((1,1,size+19,size+19),fill=(255,255,255,238),outline=(255,255,255,100),width=2)
+    plate.alpha_composite(badge,((plate.width-badge.width)//2,(plate.height-badge.height)//2))
+    im.alpha_composite(plate,(int(cx-plate.width/2),int(cy-plate.height/2)))
+    return True
+
+def match_card(im,draw,g,badges,x,y,w,h,accent,style,show_time):
+    x,y,w,h=map(int,(x,y,w,h)); card=(16,28,47); edge=mix(card,accent,.52)
+    shadow=(x+5,y+8,x+w+5,y+h+8)
+    draw.rounded_rectangle(shadow,radius=24,fill=(3,8,16,110))
+    draw.rounded_rectangle((x,y,x+w,y+h),radius=24,fill=card,outline=edge,width=2)
+    draw.rounded_rectangle((x,y,x+8,y+h),radius=4,fill=accent)
+    league,f=fit(draw,g.get('league','FUTEBOL').upper(),20 if h>170 else 16,w-230,True)
+    draw.text((x+29,y+22),league,font=f,fill=mix(accent,(255,255,255),.18))
+    if show_time:
+        draw.rounded_rectangle((x+w-151,y+15,x+w-23,y+59),radius=13,fill=mix(card,accent,.38),outline=mix(card,accent,.62),width=1)
+        draw.text((x+w-87,y+37),g.get('time','--:--'),font=font(22,True),fill='white',anchor='mm')
+    cy=int(y+h*.64); left=int(x+w*.25); right=int(x+w*.75); badge_size=94 if h>=220 else 0
+    home_badge=(badges or {}).get(g.get('home_id')); away_badge=(badges or {}).get(g.get('away_id'))
+    if style=='split':
+        draw.rounded_rectangle((x+17,y+77,x+w//2-7,y+h-18),radius=17,fill=mix(card,accent,.20))
+        draw.rounded_rectangle((x+w//2+7,y+77,x+w-17,y+h-18),radius=17,fill=mix(card,accent,.07))
+        draw.line((x+w//2,y+91,x+w//2,y+h-31),fill=mix(card,accent,.45),width=2)
+    elif style=='scoreboard':
+        draw.rounded_rectangle((x+w*.345,cy-35,x+w*.655,cy+35),radius=16,fill=mix(card,accent,.53),outline=mix(accent,(255,255,255),.35),width=1)
+        draw.text((x+w*.5,cy),'VS',font=font(29,True),fill='white',anchor='mm')
+    else:
+        draw.ellipse((x+w*.455,cy-34,x+w*.545,cy+34),fill=mix(card,accent,.28),outline=mix(card,accent,.55),width=1)
+        draw.text((x+w*.5,cy),'VS',font=font(22,True),fill='white',anchor='mm')
+    for side,cx,badge in [('home',left,home_badge),('away',right,away_badge)]:
+        has_badge=bool(badge_size and paste_badge(im,badge,cx,cy-48,badge_size))
+        text_y=cy+42 if has_badge else cy
+        value,f=fit(draw,g.get(side,''),34 if h>170 else 24,w*.36,True)
+        draw.text((cx,text_y),value,font=f,fill='white',anchor='mm')
+
+def compose(games,config,day,page,pages,badges=None):
+    W,H=FORMATS[config['format']]; landscape=W>H; pad=88 if landscape else 64
+    bg=color(config['background']); accent=color(config['accent']); lighting=config.get('football_lighting','stadium')
+    im=Image.new('RGBA',(W,H),(*bg,255)); draw=ImageDraw.Draw(im)
+    background(draw,W,H,bg,accent,lighting,config.get('football_overlay',True))
+    brand=config['brand'].strip() or 'JOGOS DO DIA'; logo=logo_image(config.get('logo',''))
+    if logo:
+        logo.thumbnail((260,95)); im.alpha_composite(logo,(pad,52))
+    else:
+        name,f=fit(draw,brand.upper(),28,600,True); draw.text((pad,62),name,font=f,fill='white')
+    tag='FUTEBOL AO VIVO' if lighting=='neon' else 'AGENDA DO FUTEBOL'
+    draw.rounded_rectangle((W-pad-282,54,W-pad,104),radius=25,fill=accent)
+    draw.text((W-pad-141,79),tag,font=font(16,True),fill=bg,anchor='mm')
+    title=config['title'] or 'Jogos do dia'; text,f=fit(draw,title.upper(),78 if not landscape else 82,W-2*pad,True)
+    draw.text((pad,166),text,font=f,fill='white')
+    top=282
+    if config.get('football_show_date',True):
+        display='/'.join(reversed(day.split('-')))
+        subtitle=display
+        if config.get('football_show_time',True): subtitle+='  •  HORÁRIOS DE '+config['timezone'].split('/')[-1].replace('_',' ').upper()
+        draw.text((pad,268),subtitle,font=font(22,True),fill=(185,204,222))
+        top=344
+    bottom=H-188; gap=18; available=bottom-top
+    ch=min((available-gap*(len(games)-1))/max(1,len(games)),410 if not landscape else 300)
+    for index,g in enumerate(games):
+        match_card(im,draw,g,badges,pad,top+index*(ch+gap),W-2*pad,ch,accent,config.get('football_match_style','versus'),config.get('football_show_time',True))
+    draw.line((pad,H-132,W-pad,H-132),fill=mix(bg,accent,.48),width=2)
+    footer,f=fit(draw,config['footer'],22,W-2*pad-105)
+    draw.text((pad,H-99),footer,font=f,fill=(191,207,223))
+    draw.text((W-pad,H-87),f'{page:02d} / {pages:02d}',font=font(19,True),fill=accent,anchor='rm')
+    return im.convert('RGB')
+
+
+# ============================================================
+# ATUALIZE RAPIDAPI MODELO REAL V1
+# ============================================================
+
+RAPID_ENV=Path(
+    "/etc/xui-gestor-teste/rapidapi_image.env"
+)
+
+MODELO_SECRET=Path(
+    "/etc/xui-gestor-teste/modelos_publicos.secret"
+)
+
+MODELOS_ROOT=Path(
+    "/opt/infoserversbot/conteudos"
+).resolve()
+
+
+def _ler_env_seguro():
+
+    dados={}
+
+    if not RAPID_ENV.is_file():
+
+        raise RuntimeError(
+            "Integração de imagem não configurada."
+        )
+
+    for linha in RAPID_ENV.read_text(
+        encoding="utf-8"
+    ).splitlines():
+
+        linha=linha.strip()
+
+        if (
+            not linha
+            or
+            linha.startswith("#")
+            or
+            "=" not in linha
+        ):
+            continue
+
+        chave,valor=linha.split(
+            "=",
+            1
+        )
+
+        dados[
+            chave.strip()
+        ]=(
+            valor.strip()
+            .strip('"')
+            .strip("'")
+        )
+
+    return dados
+
+
+def _url_modelo_temporaria(
+    caminho
+):
+
+    arquivo=Path(
+        caminho
+    ).resolve()
+
+    if (
+        arquivo != MODELOS_ROOT
+        and
+        MODELOS_ROOT not in arquivo.parents
+    ):
+
+        raise RuntimeError(
+            "Referência visual fora da biblioteca."
+        )
+
+    if not arquivo.is_file():
+
+        raise RuntimeError(
+            "Referência visual não encontrada."
+        )
+
+    secret=MODELO_SECRET.read_text(
+        encoding="utf-8"
+    ).strip()
+
+    if not secret:
+
+        raise RuntimeError(
+            "Secret de imagem temporária vazio."
+        )
+
+    rel=str(
+        arquivo.relative_to(
+            MODELOS_ROOT
+        )
+    )
+
+    exp=int(
+        time.time()
+    )+900
+
+    mensagem=(
+        f"{rel}|{exp}"
+    ).encode(
+        "utf-8"
+    )
+
+    sig=hmac.new(
+        secret.encode(
+            "utf-8"
+        ),
+        mensagem,
+        hashlib.sha256
+    ).hexdigest()
+
+    from urllib.parse import urlencode
+
+    query=urlencode({
+        "path":rel,
+        "exp":exp,
+        "sig":sig,
+    })
+
+    return (
+        "https://super.atualize.click/"
+        "api/public/modelo-temp?"
+        +query
+    )
+
+
+def _texto_jogos(
+    games,
+    day
+):
+
+    data_br="/".join(
+        reversed(
+            day.split("-")
+        )
+    )
+
+    linhas=[
+        f"DATE: {data_br}",
+    ]
+
+    for indice,g in enumerate(
+        games,
+        1
+    ):
+
+        linha=(
+            f"MATCH {indice}: "
+            f"{g.get('home','')} "
+            f"vs "
+            f"{g.get('away','')} | "
+            f"{g.get('time','--:--')} | "
+            f"{g.get('league','Futebol')}"
+        )
+
+        canais=g.get(
+            "channels",
+            []
+        )
+
+        if canais:
+
+            linha+=(
+                " | CHANNEL: "
+                +", ".join(
+                    str(x)
+                    for x in canais
+                )
+            )
+
+        linhas.append(
+            linha
+        )
+
+    return "\n".join(
+        linhas
+    )
+
+
+def _aplicar_logo_config(
+    imagem_path,
+    config
+):
+
+    logo=logo_image(
+        config.get(
+            "logo",
+            ""
+        )
+    )
+
+    if logo is None:
+
+        return
+
+    with Image.open(
+        imagem_path
+    ) as original:
+
+        base=original.convert(
+            "RGBA"
+        )
+
+    alpha=logo.getchannel(
+        "A"
+    )
+
+    bbox=alpha.getbbox()
+
+    if bbox:
+
+        logo=logo.crop(
+            bbox
+        )
+
+    if (
+        logo.width<=0
+        or
+        logo.height<=0
+    ):
+        return
+
+    max_w=int(
+        base.width*0.28
+    )
+
+    max_h=int(
+        base.height*0.09
+    )
+
+    escala=min(
+        max_w/logo.width,
+        max_h/logo.height,
+        1.0,
+    )
+
+    logo=logo.resize(
+        (
+            max(
+                1,
+                int(
+                    logo.width
+                    *escala
+                )
+            ),
+            max(
+                1,
+                int(
+                    logo.height
+                    *escala
+                )
+            ),
+        ),
+        Image.Resampling.LANCZOS
+    )
+
+    x=(
+        base.width
+        -logo.width
+    )//2
+
+    y=max(
+        20,
+        int(
+            base.height*0.018
+        )
+    )
+
+    base.alpha_composite(
+        logo,
+        (
+            x,
+            y
+        )
+    )
+
+    base.convert(
+        "RGB"
+    ).save(
+        imagem_path,
+        "PNG",
+        optimize=True
+    )
+
+
+def gerar_com_modelo_escolhido(
+    games,
+    config,
+    day,
+    destino
+):
+
+    modelo=Path(
+        str(
+            config.get(
+                "_modelo_path",
+                ""
+            )
+        )
+    )
+
+    capa=Path(
+        str(
+            config.get(
+                "_capa_path",
+                ""
+            )
+        )
+    )
+
+    if not modelo.is_file():
+
+        raise RuntimeError(
+            "O layout escolhido não foi encontrado."
+        )
+
+    env=_ler_env_seguro()
+
+    url=env.get(
+        "RAPID_IMAGE_URL",
+        ""
+    ).strip()
+
+    host=env.get(
+        "RAPID_IMAGE_HOST",
+        ""
+    ).strip()
+
+    key=env.get(
+        "RAPID_IMAGE_KEY",
+        ""
+    ).strip()
+
+    if (
+        not url
+        or
+        not host
+        or
+        not key
+    ):
+
+        raise RuntimeError(
+            "RapidAPI de imagem não configurada."
+        )
+
+    # ATUALIZE LAYOUT EXATO V2
+    # O banner de jogo usa SOMENTE o layout escolhido.
+    # A capa é um arquivo separado de abertura.
+    referencias=[
+        _url_modelo_temporaria(
+            modelo
+        )
+    ]
+
+    layout=(
+        config.get(
+            "layout",
+            "rivalidade"
+        )
+    )
+
+    tipo=(
+        "one single match"
+        if layout in (
+            "rivalidade",
+            "individual",
+        )
+        else
+        "a maximum of five matches"
+    )
+
+    dados_jogos=_texto_jogos(
+        games,
+        day
+    )
+
+    prompt=(
+        "IMAGE EDITING TASK. "
+        "Use the supplied image as the PRIMARY AND ONLY visual template. "
+        "Do not design a new poster from scratch. "
+        "\n\n"
+
+        "PRESERVE THE ORIGINAL TEMPLATE IDENTITY: "
+        "keep the same background concept, composition, visual hierarchy, "
+        "card positions, framing, lighting style, decorative shapes, "
+        "color palette, spacing and overall visual structure. "
+        "\n\n"
+
+        "You MAY modify people/players, team-related visual elements, "
+        "team names, logos, competition, date, time and broadcast channel "
+        "when necessary to represent the supplied match data. "
+        "\n\n"
+
+        "Do NOT replace the entire composition with a generic sports poster. "
+        "Do NOT invent additional matches. "
+        "Do NOT invent competition names, dates, times or channels. "
+        "Do NOT add a generic 'JOGOS DO DIA' title unless that wording "
+        "already belongs naturally to the supplied template. "
+        "\n\n"
+
+        "IMPORTANT: preserve the STYLE and STRUCTURE of the reference, "
+        "while adapting its sports content to the real match below. "
+        "\n\n"
+
+        f"{dados_jogos}"
+
+        "\n\n"
+
+        "Return one finished vertical 9:16 sports banner. "
+        "Leave the upper branding area usable because the customer's "
+        "real logo will be applied programmatically after generation."
+    )
+
+    payload={
+        "aspect_ratio":
+            "9:16",
+
+        "image":
+            referencias,
+
+        "outputFormat":
+            "png",
+
+        "outputType":
+            "binary",
+
+        "prompt":
+            prompt,
+    }
+
+    req=urllib.request.Request(
+        url,
+        data=json.dumps(
+            payload,
+            ensure_ascii=False
+        ).encode(
+            "utf-8"
+        ),
+        headers={
+            "Content-Type":
+                "application/json",
+
+            "x-rapidapi-host":
+                host,
+
+            "x-rapidapi-key":
+                key,
+        },
+        method="POST"
+    )
+
+    ultimo_erro=None
+
+    for tentativa in range(
+        1,
+        3
+    ):
+
+        try:
+
+            with urllib.request.urlopen(
+                req,
+                timeout=240
+            ) as resposta:
+
+                body=resposta.read(
+                    30*1024*1024
+                )
+
+                status=getattr(
+                    resposta,
+                    "status",
+                    200
+                )
+
+            if status!=200:
+
+                raise RuntimeError(
+                    f"RapidAPI HTTP {status}"
+                )
+
+            if not body:
+
+                raise RuntimeError(
+                    "RapidAPI retornou resposta vazia."
+                )
+
+            with Image.open(
+                io.BytesIO(
+                    body
+                )
+            ) as img:
+
+                img.convert(
+                    "RGB"
+                ).save(
+                    destino,
+                    "PNG",
+                    optimize=True
+                )
+
+            _aplicar_logo_config(
+                destino,
+                config
+            )
+
+            return destino
+
+        except urllib.error.HTTPError as exc:
+
+            try:
+
+                detalhe=exc.read(
+                    1500
+                ).decode(
+                    "utf-8",
+                    errors="replace"
+                )
+
+            except Exception:
+
+                detalhe=""
+
+            ultimo_erro=RuntimeError(
+                "RapidAPI retornou HTTP "
+                f"{exc.code}: "
+                f"{detalhe[:300]}"
+            )
+
+            if exc.code not in (
+                429,
+                500,
+                502,
+                503,
+                504,
+            ):
+                break
+
+        except Exception as exc:
+
+            ultimo_erro=exc
+
+        if tentativa<2:
+
+            time.sleep(
+                2
+            )
+
+    raise RuntimeError(
+        "Não foi possível gerar usando o modelo "
+        f"selecionado: {ultimo_erro}"
+    )
+
+
+def render(games,config,day,out,cache,progress=lambda n:None):
+    if not games: raise ValueError('Não há jogos das ligas selecionadas nesta data.')
+    if len(games)>160: raise ValueError('Selecione no máximo 160 jogos por geração.')
+    out.mkdir(parents=True,exist_ok=True)
+    # ATUALIZE RIVALIDADE MIX5 V2
+    layout=config.get(
+        'layout',
+        'rivalidade'
+    )
+
+    # Compatibilidade com configurações antigas.
+    if layout == 'individual':
+        layout='rivalidade'
+
+    if layout == 'agenda':
+        layout='mix5'
+
+    if layout == 'rivalidade':
+        # 1 jogo por banner.
+        n=1
+
+    elif layout == 'mix5':
+        # Até 5 jogos por banner.
+        n=5
+
+    else:
+        raise ValueError(
+            'Tipo de banner inválido.'
+        )
+
+    groups=[
+        games[i:i+n]
+        for i in range(
+            0,
+            len(games),
+            n
+        )
+    ]
+
+    badges={}
+    if config.get('team_logos',True):
+        for tid in {g.get(k) for g in games for k in ['home_id','away_id']}:
+            if tid: badges[tid]=team_badge(tid,cache)
+    files=[]
+    for i,group in enumerate(groups,1):
+
+        p=out/f'banner-{i:03d}.png'
+
+        # ATUALIZE SEM FALLBACK V2
+        #
+        # Nunca entregar um banner genérico quando
+        # o cliente escolheu um modelo.
+        if not config.get('_modelo_path'):
+
+            raise RuntimeError(
+                'O modelo selecionado não chegou ao renderizador. '
+                'A geração foi interrompida para evitar criar '
+                'um banner diferente do escolhido.'
+            )
+
+        print(
+            '[MEDIA_RENDER] '
+            f'modelo={config.get("_modelo_nome")} '
+            f'categoria={config.get("_modelo_categoria")} '
+            f'layout={config.get("layout")} '
+            f'jogos={len(group)}',
+            flush=True
+        )
+
+        print(
+            '[MEDIA_RENDER] modo=IA '
+            f'modelo={config.get("_modelo_nome")} '
+            f'categoria={config.get("_modelo_categoria")} '
+            f'layout={config.get("layout")} '
+            f'jogos={len(group)}',
+            flush=True
+        )
+
+        gerar_com_modelo_escolhido(
+            group,
+            config,
+            day,
+            p
+        )
+
+        files.append(
+            p.name
+        )
+
+        progress(i)
+    output_mode=config.get(
+        'output_mode',
+        'both'
+    )
+
+    # output_mode é a fonte única da verdade.
+    # "banner" nunca cria MP4.
+    if output_mode in ('both','video'):
+        import imageio_ffmpeg
+        exe=imageio_ffmpeg.get_ffmpeg_exe(); W,H=FORMATS[config['format']]; seconds=config['seconds_per_page']
+        for part,start in enumerate(range(0,len(groups),12),1):
+            segments=[]
+            for idx in range(start,min(start+12,len(groups))):
+                segment=out/f'segment-{idx:03d}.mp4'; segments.append(segment); frames=seconds*25
+                filt=f"zoompan=z='min(zoom+0.00015,1.012)':x='iw/2-iw/zoom/2':y='ih/2-ih/zoom/2':d={frames}:s={W}x{H}:fps=25,fade=t=in:st=0:d=0.3,fade=t=out:st={seconds-0.3}:d=0.3,format=yuv420p"
+                subprocess.run([exe,'-y','-loglevel','error','-threads','2','-filter_threads','1','-i',str(out/f'banner-{idx+1:03d}.png'),'-vf',filt,'-frames:v',str(frames),'-c:v','libx264','-preset','veryfast','-crf','24','-threads','2','-an',str(segment)],check=True,timeout=180,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+                progress(len(groups)+idx+1)
+            concat=out/'concat.txt'; concat.write_text(''.join("file '"+p.name+"'\n" for p in segments))
+            video=out/f'video-{part:02d}.mp4'
+            subprocess.run([exe,'-y','-loglevel','error','-f','concat','-safe','1','-i',str(concat),'-c','copy','-movflags','+faststart',str(video)],check=True,timeout=40,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+
+            # ATUALIZE OUTPUT MODE AUDIO V1
+            audio_path=Path(
+                str(
+                    config.get(
+                        '_audio_path',
+                        ''
+                    )
+                )
+            )
+
+            if (
+                config.get(
+                    'audio_mode'
+                )
+                in (
+                    'own',
+                    'library',
+                )
+                and
+                audio_path.is_file()
+            ):
+                com_audio=out/f'video-{part:02d}-audio.mp4'
+
+                subprocess.run(
+                    [
+                        exe,
+                        '-y',
+                        '-loglevel','error',
+
+                        '-i',
+                        str(video),
+
+                        '-stream_loop','-1',
+                        '-i',
+                        str(audio_path),
+
+                        '-map','0:v:0',
+                        '-map','1:a:0',
+
+                        '-c:v','copy',
+                        '-c:a','aac',
+                        '-b:a','160k',
+
+                        '-shortest',
+                        '-movflags','+faststart',
+
+                        str(com_audio),
+                    ],
+                    check=True,
+                    timeout=120,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+
+                com_audio.replace(
+                    video
+                )
+
+            files.append(video.name); concat.unlink()
+            for p in segments: p.unlink()
+    # Se cliente pediu somente vídeo,
+    # os PNG foram necessários como frames,
+    # mas não são entregues no resultado final.
+    if output_mode == 'video':
+
+        para_remover=[
+            nome
+            for nome in files
+            if nome.endswith('.png')
+        ]
+
+        for nome in para_remover:
+
+            try:
+                (
+                    out
+                    / nome
+                ).unlink(
+                    missing_ok=True
+                )
+            except Exception:
+                pass
+
+        files=[
+            nome
+            for nome in files
+            if not nome.endswith('.png')
+        ]
+
+    # Se pediu somente banner,
+    # não haverá MP4.
+    if output_mode == 'banner':
+
+        files=[
+            nome
+            for nome in files
+            if not nome.endswith('.mp4')
+        ]
+
+    return files

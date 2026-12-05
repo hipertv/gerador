@@ -1,0 +1,4 @@
+Pacote de desenvolvimento.
+Bancos e arquivos privados conhecidos excluidos.
+Revise credenciais no codigo antes de publicar.
+Nao utilizar dados reais de clientes.

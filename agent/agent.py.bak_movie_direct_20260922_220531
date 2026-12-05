@@ -1,0 +1,171 @@
+"""Agente local XUI. Credenciais de MySQL e TMDB nunca saem do servidor."""
+import hashlib,ipaddress,json,os,re,socket,sqlite3,subprocess,sys,time
+from pathlib import Path
+from urllib.parse import urlparse
+import httpx,pymysql
+from pymysql.cursors import DictCursor
+from m3u import parse,normalize
+
+class Review(Exception):pass
+class Agent:
+ def __init__(self,config):
+  self.cfg=config;self.api=config['api_url'].rstrip('/');self.http=httpx.Client(timeout=45,follow_redirects=False,trust_env=False)
+  if not self.api.startswith('https://') and not config.get('allow_local_http',False):raise ValueError('A API deve usar HTTPS.')
+  self.headers={'Authorization':'Bearer '+config['token']};self.report_at=0
+ def connect(self):return pymysql.connect(**self.cfg['mysql'],charset='utf8mb4',cursorclass=DictCursor,autocommit=False)
+ def post(self,path,payload=None):
+  r=self.http.post(self.api+path,headers=self.headers,json=payload or {});r.raise_for_status();return r.json()
+ def inventory(self):
+  with self.connect() as c:
+   with c.cursor() as q:
+    q.execute('SELECT id,server_name FROM servers');servers=q.fetchall()
+    q.execute('SELECT id,category_name,category_type FROM streams_categories');categories=q.fetchall()
+    q.execute('SELECT id,bouquet_name FROM bouquets');bouquets=q.fetchall()
+    q.execute('SELECT tmdb_api_key,tmdb_language FROM settings LIMIT 1');settings=q.fetchone() or {}
+    self.key=settings.get('tmdb_api_key') or '';self.language=settings.get('tmdb_language') or 'pt-BR'
+    q.execute('SELECT type_id,type_key FROM streams_types');self.types={r['type_key']:r['type_id'] for r in q.fetchall()}
+    expected={'streams':{'id','type','stream_source','direct_source','notes','category_id'},'streams_servers':{'stream_id','server_id','on_demand'},'streams_episodes':{'series_id','stream_id','season_num','episode_num'}}
+    for table,fields in expected.items():
+     q.execute('SHOW COLUMNS FROM '+table)
+     if not fields.issubset({r['Field'] for r in q.fetchall()}):raise ValueError('Estrutura XUI incompatível: '+table)
+  if not all(k in self.types for k in ['live','movie','series']):raise ValueError('Tipos XUI ausentes.')
+  self.inv={'servers':servers,'categories':categories,'bouquets':bouquets,'tmdb_configured':bool(self.key),'schema_ok':True,'version':'0.1.0','activation_configured':bool(self.cfg.get('post_import_command'))}
+  self.tmdb_cache={};self.post('/agent/heartbeat',{'inventory':self.inv})
+ def tmdb(self,item):
+  kind='tv' if item['type']=='series' else 'movie';title=item.get('series_title',item['name'])
+  year=re.search(r'\b(19\d{2}|20\d{2})\b',title)
+  clean=re.sub(r'\b(19\d{2}|20\d{2}|1080p|720p|2160p|4K|FHD|HD|DUBLADO|LEGENDADO)\b','',title,flags=re.I).strip(' ()[]- ')
+  cachekey=(kind,clean,item.get('tmdb_id',''))
+  if cachekey in self.tmdb_cache:return self.tmdb_cache[cachekey]
+  if not self.key:raise Review('Chave TMDB ausente no XUI. Configure-a ou desative TMDB nesta fonte.')
+  params={'language':self.language};headers={}
+  if len(self.key)>64:headers['Authorization']='Bearer '+self.key
+  else:params['api_key']=self.key
+  explicit=item.get('tmdb_id','')
+  if explicit.isdigit():id=int(explicit)
+  else:
+   r=self.http.get('https://api.themoviedb.org/3/search/'+kind,params={**params,'query':clean,**({'year' if kind=='movie' else 'first_air_date_year':year[0]} if year else {})},headers=headers);r.raise_for_status()
+   matches=[x for x in r.json().get('results',[]) if normalize(x.get('title',x.get('name','')))==normalize(clean) or normalize(x.get('original_title',x.get('original_name','')))==normalize(clean)]
+   if len(matches)!=1:raise Review('TMDB sem correspondência única. Informe tmdb-id na lista ou revise o nome.')
+   id=matches[0]['id']
+  r=self.http.get(f'https://api.themoviedb.org/3/{kind}/{id}',params=params,headers=headers);r.raise_for_status();v=r.json()
+  out={'id':id,'plot':v.get('overview',''),'genre':', '.join(g['name'] for g in v.get('genres',[])),'poster':'https://image.tmdb.org/t/p/w500'+v['poster_path'] if v.get('poster_path') else '', 'rating':v.get('vote_average',0),'release_date':v.get('release_date',v.get('first_air_date_date',v.get('first_air_date',''))),'runtime':v.get('runtime',0)}
+  self.tmdb_cache[cachekey]=out;return out
+ def safe_lines(self,url):
+  # Conexão usa IP público previamente validado, mantendo Host/SNI: evita DNS rebinding.
+  for _ in range(4):
+   p=urlparse(url)
+   if p.scheme not in ['http','https'] or not p.hostname or p.username:raise ValueError('URL inválida.')
+   port=p.port or (443 if p.scheme=='https' else 80)
+   ips=list({v[4][0] for v in socket.getaddrinfo(p.hostname,port,type=socket.SOCK_STREAM)})
+   if not ips or any(not ipaddress.ip_address(x).is_global for x in ips):raise ValueError('A fonte precisa usar endereço público.')
+   ip=ips[0];host='['+ip+']' if ':' in ip else ip
+   pinned=p._replace(netloc=f'{host}:{port}').geturl()
+   hostheader=p.hostname+((':'+str(p.port)) if p.port else '')
+   with self.http.stream('GET',pinned,headers={'Host':hostheader},extensions={'sni_hostname':p.hostname.encode()}) as r:
+    if r.status_code in [301,302,303,307,308]:
+     from urllib.parse import urljoin
+     url=urljoin(url,r.headers['location']);continue
+    r.raise_for_status();size=0
+    for line in r.iter_lines():
+     size+=len(line.encode())
+     if size>100*1024*1024 or len(line)>65536:raise ValueError('Lista excede limite de tamanho.')
+     yield line
+    return
+  raise ValueError('Redirecionamentos em excesso.')
+ def progress(self,j,result,status='running'):
+  if status!='running' or time.time()-self.report_at>25:
+   self.post('/agent/jobs/'+j['id'],{'lease':j['lease'],'status':status,'result':result});self.report_at=time.time()
+ def validate_options(self,o):
+  if o['server_id'] not in {s['id'] for s in self.inv['servers']}:raise ValueError('Servidor de destino não existe no XUI.')
+  if any(x not in {b['id'] for b in self.inv['bouquets']} for x in o['bouquet_ids']):raise ValueError('Bouquet não existe no XUI.')
+  if o['direct_source'] and o['on_demand']:raise ValueError('Modo direto incompatível com on-demand neste adaptador.')
+  if o.get('category_id') and o['category_id'] not in {c['id'] for c in self.inv['categories']}:raise ValueError('Categoria inexistente.')
+ def upsert(self,c,item,j,meta):
+  o=j['options'];kind=item['type'];category_type={'live':'live','movie':'movie','series':'series'}[kind]
+  marker='XUIGESTOR:'+j['source_id']+':'+item['key']
+  with c.cursor() as q:
+   cat=o.get('category_id')
+   if cat:
+    q.execute('SELECT category_type FROM streams_categories WHERE id=%s',(cat,));row=q.fetchone()
+    if not row or row['category_type']!=category_type:raise Review('A categoria escolhida não corresponde ao tipo do conteúdo.')
+   else:
+    q.execute('SELECT id FROM streams_categories WHERE category_name=%s AND category_type=%s ORDER BY id',(item['group'],category_type));rows=q.fetchall()
+    if len(rows)>1:raise Review('Há categorias duplicadas no XUI; selecione uma categoria explicitamente.')
+    if rows:cat=rows[0]['id']
+    elif not o['create_categories']:raise Review('Categoria ausente e criação automática desativada.')
+    else:q.execute('INSERT INTO streams_categories(category_name,category_type) VALUES(%s,%s)',(item['group'],category_type));cat=q.lastrowid
+   q.execute('SELECT id FROM streams WHERE notes=%s FOR UPDATE',(marker,));existing=q.fetchall()
+   if len(existing)>1:raise Review('Identificador de importação duplicado no XUI.')
+   props={'name':item['name'],'plot':meta.get('plot',''),'genre':meta.get('genre',''),'movie_image':meta.get('poster') or item['icon'],'rating':meta.get('rating',0),'releasedate':meta.get('release_date',''),'duration_secs':int(meta.get('runtime',0) or 0)*60}
+   values={'type':self.types[kind],'category_id':json.dumps([cat]),'stream_display_name':item['name'],'stream_source':json.dumps([item['url']]),'stream_icon':meta.get('poster') or item['icon'],'notes':marker,'direct_source':int(o['direct_source']),'channel_id':item['tvg_id'],'tmdb_id':meta.get('id'),'tmdb_language':self.language if meta else None}
+   if kind!='live':values['movie_properties']=json.dumps(props,ensure_ascii=False)
+   if existing:
+    id=existing[0]['id'];q.execute('UPDATE streams SET '+','.join('`'+k+'`=%s' for k in values)+' WHERE id=%s',tuple(values.values())+(id,))
+   else:
+    values['added']=int(time.time());q.execute('INSERT INTO streams ('+','.join('`'+k+'`' for k in values)+') VALUES('+','.join(['%s']*len(values))+')',tuple(values.values()));id=q.lastrowid
+   q.execute('INSERT INTO streams_servers(stream_id,server_id,on_demand) VALUES(%s,%s,%s) ON DUPLICATE KEY UPDATE on_demand=VALUES(on_demand)',(id,o['server_id'],int(o['on_demand'] if kind=='live' else False)))
+   bouquet_item=id;bouquet_col={'live':'bouquet_channels','movie':'bouquet_movies','series':'bouquet_series'}[kind]
+   if kind=='series':
+    q.execute('SELECT id FROM streams_series WHERE title=%s AND category_id=%s ORDER BY id FOR UPDATE',(item['series_title'],json.dumps([cat])));rows=q.fetchall()
+    if len(rows)>1:raise Review('Série duplicada no XUI.')
+    if rows:series_id=rows[0]['id']
+    else:
+     q.execute('INSERT INTO streams_series(title,category_id,cover,plot,genre,tmdb_id,last_modified) VALUES(%s,%s,%s,%s,%s,%s,%s)',(item['series_title'],json.dumps([cat]),meta.get('poster') or item['icon'],meta.get('plot',''),meta.get('genre',''),meta.get('id'),int(time.time())));series_id=q.lastrowid
+    q.execute('SELECT id,stream_id FROM streams_episodes WHERE series_id=%s AND season_num=%s AND episode_num=%s FOR UPDATE',(series_id,item['season'],item['episode']));eps=q.fetchall()
+    if eps and (len(eps)>1 or eps[0]['stream_id']!=id):raise Review('O episódio já existe e não pertence a esta importação.')
+    if not eps:q.execute('INSERT INTO streams_episodes(season_num,episode_num,series_id,stream_id) VALUES(%s,%s,%s,%s)',(item['season'],item['episode'],series_id,id))
+    q.execute('UPDATE streams SET series_no=%s WHERE id=%s',(item['episode'],id));q.execute('UPDATE streams_series SET last_modified=%s WHERE id=%s',(int(time.time()),series_id));bouquet_item=series_id
+   for bid in o['bouquet_ids']:
+    q.execute('SELECT '+bouquet_col+' AS items FROM bouquets WHERE id=%s FOR UPDATE',(bid,));r=q.fetchone()
+    if not r:raise Review('Bouquet removido durante a importação.')
+    arr=json.loads(r['items'] or '[]')
+    if not isinstance(arr,list):raise Review('Bouquet com formato incompatível.')
+    if bouquet_item not in arr:arr.append(bouquet_item);q.execute('UPDATE bouquets SET '+bouquet_col+'=%s WHERE id=%s',(json.dumps(arr),bid))
+  return 'updated' if existing else 'created'
+ def execute(self,j):
+  self.validate_options(j['options']);apply=bool(self.cfg.get('apply_imports',False));result={'created':0,'updated':0,'review':0,'checked':0,'mode':'apply' if apply else 'dry_run','issues':[]};seen=set()
+  with self.connect() as c:
+   with c.cursor() as q:
+    q.execute("SELECT GET_LOCK('xui_gestor_import',5) AS locked")
+    if not q.fetchone()['locked']:raise ValueError('Outra importação está em execução.')
+   try:
+    for item in parse(self.safe_lines(j['url']),j['options']['content_type']):
+     self.progress(j,result)
+     result['checked']+=1
+     try:
+      if 'error' in item:raise Review(item['error'])
+      if item['key'] in seen:raise Review('Nome e categoria repetidos na mesma lista; item não importado.')
+      seen.add(item['key']);meta=self.tmdb(item) if j['options']['use_tmdb'] and item['type']!='live' else {}
+      if apply:result[self.upsert(c,item,j,meta)]+=1;c.commit()
+     except Review as e:
+      c.rollback();result['review']+=1
+      if len(result['issues'])<50:result['issues'].append({'name':item.get('name',''),'reason':str(e)})
+     except (httpx.HTTPError,pymysql.MySQLError):
+      c.rollback();raise
+    if not apply:status='review';result['message']='Simulação concluída. Nenhuma tabela alterada. Habilite apply_imports após validar o ambiente.'
+    elif self.cfg.get('post_import_command'):
+     # Lista local de argumentos, nunca interpolada nem recebida do SaaS.
+     subprocess.run(self.cfg['post_import_command'],check=True,timeout=300,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+     status='review' if result['review'] else 'completed'
+    else:status='pending_activation';result['message']='Dados gravados. Falta validar e configurar a atualização do cache/início dos streams para esta versão do XUI.'
+    self.progress(j,result,status)
+   finally:
+    with c.cursor() as q:q.execute("SELECT RELEASE_LOCK('xui_gestor_import')")
+ def run(self):
+  while True:
+   job=None
+   try:
+    self.inventory();job=self.post('/agent/claim')['job']
+    if job:self.execute(job)
+   except Exception as e:
+    # Erros HTTP/SQL podem conter URLs ou credenciais; enviar somente classe.
+    print('Falha:',type(e).__name__,flush=True)
+    if job:
+     try:self.progress(job,{'message':'Falha na execução: '+type(e).__name__+'. Consulte o servidor; não foram enviados dados sensíveis.'},'failed')
+     except Exception:pass
+   time.sleep(30)
+if __name__=='__main__':
+ config=Path(sys.argv[1] if len(sys.argv)>1 else '/etc/xui-gestor/agent.json')
+ if os.name=='posix' and config.stat().st_mode & 0o077:raise SystemExit('Use chmod 600 no arquivo de configuração.')
+ Agent(json.loads(config.read_text())).run()
